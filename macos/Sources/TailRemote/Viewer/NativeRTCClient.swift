@@ -104,7 +104,7 @@ final class NativeRTCClient: NSObject, RTCPeerConnectionDelegate, RTCDataChannel
         RTCInitializeSSL()
         let factory = RTCPeerConnectionFactory(
             encoderFactory: nil,
-            decoderFactory: RTCDefaultVideoDecoderFactory(),
+            decoderFactory: NativeVideoDecoderFactory(),
             audioDevice: sharedAudioDevice
         )
         let opts = RTCPeerConnectionFactoryOptions()

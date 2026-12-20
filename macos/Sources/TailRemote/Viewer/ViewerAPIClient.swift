@@ -5,11 +5,20 @@ struct ViewerDisplayInfo: Decodable, Equatable, Sendable {
     let name: String?
     let width: Int
     let height: Int
+    let pixelWidth: Int?
+    let pixelHeight: Int?
     let primary: Bool?
     let isVirtual: Bool?
     let hdr: Bool?
     let canRestore: Bool?
     let modes: [[Int]]?
+
+    var isHiDPI: Bool {
+        if let pixelWidth, width > 0 {
+            return pixelWidth >= width * 2
+        }
+        return false
+    }
 
     var displayName: String {
         if let name, !name.isEmpty { return name }

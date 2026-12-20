@@ -53,21 +53,170 @@ private final class DisplayModeMenuToken: NSObject {
     }
 }
 
-@MainActor
-final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
-    private struct StreamPreset {
-        let title: String
-        let maxBitrateMbps: Int
-        let fps: Int
+/// TailRemote-style 56x12 translucent pill handle with centered white bar (click to expand).
+private final class TailRemoteRevealHandle: NSButton {
+    private let barLayer = CALayer()
+    private var hoverArea: NSTrackingArea?
+    private var isHovered = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        title = ""
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.26).cgColor
+        layer?.backgroundColor = NSColor(srgbRed: 18/255, green: 18/255, blue: 22/255, alpha: 0.56).cgColor
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.36
+        layer?.shadowRadius = 4
+        layer?.shadowOffset = CGSize(width: 0, height: -1)
+
+        barLayer.backgroundColor = NSColor.white.withAlphaComponent(0.88).cgColor
+        barLayer.cornerRadius = 1.25
+        layer?.addSublayer(barLayer)
     }
 
-    private static let presets: [StreamPreset] = [
-        StreamPreset(title: "Auto · 60 FPS (40M)", maxBitrateMbps: 40, fps: 60),
-        StreamPreset(title: "流畅 · 30 FPS (12M)", maxBitrateMbps: 12, fps: 30),
-        StreamPreset(title: "高清 · 60 FPS (25M)", maxBitrateMbps: 25, fps: 60),
-        StreamPreset(title: "超清 · 60 FPS (45M)", maxBitrateMbps: 45, fps: 60),
-        StreamPreset(title: "高刷 · 120 FPS (50M)", maxBitrateMbps: 50, fps: 120)
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        barLayer.frame = CGRect(
+            x: (bounds.width - 32) * 0.5,
+            y: (bounds.height - 2.5) * 0.5,
+            width: 32,
+            height: 2.5
+        )
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        layer?.backgroundColor = NSColor(
+            srgbRed: 18/255,
+            green: 18/255,
+            blue: 22/255,
+            alpha: isHovered ? 0.78 : 0.56
+        ).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.42 : 0.26).cgColor
+    }
+}
+
+/// TailRemote-style 30px tall full-capsule toolbar button with subtle white hover highlight.
+private final class TailRemotePillButton: NSButton {
+    private var hoverArea: NSTrackingArea?
+    private var isHovered = false
+    var isActiveHighlight = false {
+        didSet { updateHighlight() }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 15
+        font = .systemFont(ofSize: 12.5, weight: .medium)
+        contentTintColor = NSColor(srgbRed: 244/255, green: 244/255, blue: 245/255, alpha: 0.92)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        let padX: CGFloat = title.isEmpty ? 14 : 20
+        return NSSize(width: max(30, base.width + padX), height: 30)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateHighlight()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateHighlight()
+    }
+
+    func updateHighlight() {
+        if isHovered {
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        } else if isActiveHighlight {
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.11).cgColor
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+        }
+    }
+}
+
+@MainActor
+final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
+    private struct BitrateOption {
+        let title: String
+        let mbps: Int
+    }
+
+    private enum CodecOption: String {
+        case hevc = "H265"
+        case h264 = "H264"
+
+        var menuTitle: String {
+            switch self {
+            case .hevc: return "H.265 (HEVC)"
+            case .h264: return "H.264"
+            }
+        }
+    }
+
+    private static let bitrateOptions: [BitrateOption] = [
+        BitrateOption(title: "自动（高清 40M）", mbps: 40),
+        BitrateOption(title: "原画 40M", mbps: 40),
+        BitrateOption(title: "超清 20M", mbps: 20),
+        BitrateOption(title: "高清 12M", mbps: 12),
+        BitrateOption(title: "流畅 6M", mbps: 6)
     ]
+
+    private static let fpsOptions: [Int] = [120, 90, 60, 30]
 
     private let peerID: String
     private var peerName: String
@@ -84,18 +233,18 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     private let hudLabel = NSTextField(labelWithString: "Connecting…")
     private var hudHovered = false
 
-    // Top-center floating menu handle & expanded pill toolbar
-    private let revealButton = NSButton()
+    // Top-center TailRemote-style handle & floating pill toolbar
+    private let revealHandle = TailRemoteRevealHandle()
     private let floatingToolbar = NSVisualEffectView()
-    private let pinButton = NSButton()
-    private let displayButton = NSButton()
-    private let qualityButton = NSButton()
-    private let muteButton = NSButton()
-    private let captureButton = NSButton()
-    private let hudToggleButton = NSButton()
-    private let fullscreenButton = NSButton()
-    private let reconnectButton = NSButton()
-    private let collapseButton = NSButton()
+    private let pinButton = TailRemotePillButton()
+    private let displayButton = TailRemotePillButton()
+    private let qualityButton = TailRemotePillButton()
+    private let muteButton = TailRemotePillButton()
+    private let captureButton = TailRemotePillButton()
+    private let hudToggleButton = TailRemotePillButton()
+    private let fullscreenButton = TailRemotePillButton()
+    private let reconnectButton = TailRemotePillButton()
+    private let collapseButton = TailRemotePillButton()
 
     private let toastLabel = NSTextField(labelWithString: "")
     private let authOverlay = NSVisualEffectView()
@@ -117,7 +266,11 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     private var currentSessionID: String?
     private var currentDisplayID: String?
     private var latestStats: ViewerRTCStats?
-    private var selectedPresetIndex = 0
+
+    private var selectedBitrateIndex = 0
+    private var selectedFPS = 60
+    private var selectedCodec: CodecOption = .hevc
+
     private var audioEnabled = false
     private var isMuted = true
     private var showHUD = true
@@ -214,9 +367,9 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         hudContainer.state = .active
         hudContainer.appearance = NSAppearance(named: .darkAqua)
         hudContainer.wantsLayer = true
-        hudContainer.layer?.cornerRadius = 8
+        hudContainer.layer?.cornerRadius = 11
         hudContainer.layer?.masksToBounds = true
-        hudContainer.layer?.borderWidth = 0.5
+        hudContainer.layer?.borderWidth = 1
         hudContainer.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
         hudContainer.translatesAutoresizingMaskIntoConstraints = false
         hudContainer.isHidden = !showHUD
@@ -253,79 +406,47 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         ])
     }
 
-    private func stylePillButton(_ button: NSButton, title: String? = nil, symbol: String, tooltip: String) {
-        button.bezelStyle = .recessed
-        button.isBordered = false
-        button.contentTintColor = NSColor.white.withAlphaComponent(0.92)
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+    private func configureButton(_ button: TailRemotePillButton, title: String? = nil, symbol: String, tooltip: String, action: Selector) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)?.withSymbolConfiguration(cfg)
         button.imagePosition = title == nil ? .imageOnly : .imageLeading
         button.title = title ?? ""
-        button.font = .systemFont(ofSize: 12, weight: .medium)
         button.toolTip = tooltip
         button.target = self
-        button.wantsLayer = true
-        button.layer?.cornerRadius = 6
+        button.action = action
         button.translatesAutoresizingMaskIntoConstraints = false
     }
 
     private func configureTopFloatingMenu() {
-        // Collapsed top-center handle button (click to expand)
-        revealButton.bezelStyle = .recessed
-        revealButton.isBordered = false
-        revealButton.wantsLayer = true
-        revealButton.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.62).cgColor
-        revealButton.layer?.cornerRadius = 11
-        revealButton.layer?.borderWidth = 0.5
-        revealButton.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
-        revealButton.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "展开菜单")
-        revealButton.contentTintColor = NSColor.white.withAlphaComponent(0.9)
-        revealButton.title = " 菜单"
-        revealButton.imagePosition = .imageTrailing
-        revealButton.font = .systemFont(ofSize: 11, weight: .medium)
-        revealButton.toolTip = "点击展开控制菜单"
-        revealButton.target = self
-        revealButton.action = #selector(expandToolbarAction)
-        revealButton.translatesAutoresizingMaskIntoConstraints = false
-        containerView.addSubview(revealButton)
+        // Collapsed TailRemote-style top-center pill handle (click to expand)
+        revealHandle.toolTip = "点击展开控制栏"
+        revealHandle.target = self
+        revealHandle.action = #selector(expandToolbarAction)
+        revealHandle.translatesAutoresizingMaskIntoConstraints = false
+        containerView.addSubview(revealHandle)
 
-        // Expanded floating pill toolbar
+        // Expanded TailRemote-style full-capsule translucent toolbar
         floatingToolbar.material = .hudWindow
         floatingToolbar.blendingMode = .withinWindow
         floatingToolbar.state = .active
         floatingToolbar.appearance = NSAppearance(named: .darkAqua)
         floatingToolbar.wantsLayer = true
-        floatingToolbar.layer?.cornerRadius = 12
+        floatingToolbar.layer?.backgroundColor = NSColor(srgbRed: 18/255, green: 18/255, blue: 22/255, alpha: 0.62).cgColor
+        floatingToolbar.layer?.cornerRadius = 20
         floatingToolbar.layer?.masksToBounds = true
-        floatingToolbar.layer?.borderWidth = 0.5
-        floatingToolbar.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        floatingToolbar.layer?.borderWidth = 1
+        floatingToolbar.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
         floatingToolbar.translatesAutoresizingMaskIntoConstraints = false
 
-        stylePillButton(pinButton, symbol: "pin", tooltip: "固定菜单栏")
-        pinButton.action = #selector(togglePinAction)
-
-        stylePillButton(displayButton, title: " 显示器", symbol: "display", tooltip: "切换显示器与分辨率")
-        displayButton.action = #selector(showDisplayMenuAction(_:))
-
-        stylePillButton(qualityButton, title: " 画质", symbol: "slider.horizontal.3", tooltip: "切换清晰度与帧率")
-        qualityButton.action = #selector(showQualityMenuAction(_:))
-
-        stylePillButton(muteButton, title: " 声音", symbol: "speaker.slash.fill", tooltip: "开启/静音远端声音")
-        muteButton.action = #selector(toggleMuteAction)
-
-        stylePillButton(captureButton, title: " 快捷键", symbol: "keyboard", tooltip: "捕获 macOS 组合快捷键 (⌃⌥Esc 切换)")
-        captureButton.action = #selector(toggleCaptureAction)
-
-        stylePillButton(hudToggleButton, symbol: "gauge.with.dots.needle.bottom.50percent", tooltip: "显示/隐藏左下角状态栏")
-        hudToggleButton.action = #selector(toggleHUDAction)
-
-        stylePillButton(fullscreenButton, symbol: "arrow.up.left.and.arrow.down.right", tooltip: "切换全屏")
-        fullscreenButton.action = #selector(toggleFullscreenAction)
-
-        stylePillButton(reconnectButton, symbol: "arrow.clockwise", tooltip: "重新连接")
-        reconnectButton.action = #selector(reconnectAction)
-
-        stylePillButton(collapseButton, symbol: "chevron.up", tooltip: "收起菜单栏")
-        collapseButton.action = #selector(collapseToolbarAction)
+        configureButton(pinButton, symbol: "pin", tooltip: "固定控制栏", action: #selector(togglePinAction))
+        configureButton(displayButton, title: " 显示器", symbol: "display", tooltip: "显示器与分辨率", action: #selector(showDisplayMenuAction(_:)))
+        configureButton(qualityButton, title: " 画质", symbol: "slider.horizontal.3", tooltip: "传输速率、帧率与编码", action: #selector(showQualityMenuAction(_:)))
+        configureButton(muteButton, title: " 声音", symbol: "speaker.slash.fill", tooltip: "开启/静音远端声音", action: #selector(toggleMuteAction))
+        configureButton(captureButton, title: " 快捷键", symbol: "keyboard", tooltip: "捕获 macOS 组合快捷键 (⌃⌥Esc 切换)", action: #selector(toggleCaptureAction))
+        configureButton(hudToggleButton, symbol: "gauge.with.dots.needle.bottom.50percent", tooltip: "显示/隐藏左下角状态栏", action: #selector(toggleHUDAction))
+        configureButton(fullscreenButton, symbol: "arrow.up.left.and.arrow.down.right", tooltip: "切换全屏", action: #selector(toggleFullscreenAction))
+        configureButton(reconnectButton, symbol: "arrow.clockwise", tooltip: "重新连接", action: #selector(reconnectAction))
+        configureButton(collapseButton, symbol: "chevron.up", tooltip: "收起控制栏", action: #selector(collapseToolbarAction))
 
         let div1 = makeDivider()
         let div2 = makeDivider()
@@ -344,23 +465,23 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         ])
         barStack.orientation = .horizontal
         barStack.alignment = .centerY
-        barStack.spacing = 10
+        barStack.spacing = 3
         barStack.translatesAutoresizingMaskIntoConstraints = false
         floatingToolbar.addSubview(barStack)
         containerView.addSubview(floatingToolbar)
 
         NSLayoutConstraint.activate([
-            revealButton.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 8),
-            revealButton.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
-            revealButton.heightAnchor.constraint(equalToConstant: 22),
-            revealButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 66),
+            revealHandle.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 6),
+            revealHandle.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
+            revealHandle.widthAnchor.constraint(equalToConstant: 56),
+            revealHandle.heightAnchor.constraint(equalToConstant: 12),
 
-            floatingToolbar.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 10),
+            floatingToolbar.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 12),
             floatingToolbar.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
-            barStack.leadingAnchor.constraint(equalTo: floatingToolbar.leadingAnchor, constant: 12),
-            barStack.trailingAnchor.constraint(equalTo: floatingToolbar.trailingAnchor, constant: -12),
-            barStack.topAnchor.constraint(equalTo: floatingToolbar.topAnchor, constant: 7),
-            barStack.bottomAnchor.constraint(equalTo: floatingToolbar.bottomAnchor, constant: -7)
+            floatingToolbar.heightAnchor.constraint(equalToConstant: 40),
+            barStack.leadingAnchor.constraint(equalTo: floatingToolbar.leadingAnchor, constant: 5),
+            barStack.trailingAnchor.constraint(equalTo: floatingToolbar.trailingAnchor, constant: -5),
+            barStack.centerYAnchor.constraint(equalTo: floatingToolbar.centerYAnchor)
         ])
 
         refreshToolbarButtonAppearances()
@@ -369,11 +490,11 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     private func makeDivider() -> NSView {
         let v = NSView()
         v.wantsLayer = true
-        v.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        v.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
         v.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             v.widthAnchor.constraint(equalToConstant: 1),
-            v.heightAnchor.constraint(equalToConstant: 14)
+            v.heightAnchor.constraint(equalToConstant: 16)
         ])
         return v
     }
@@ -527,9 +648,10 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
     private func refreshHUDText() {
         guard let stats = latestStats else { return }
-        let logicalW = currentDisplay?.width
-        let logicalH = currentDisplay?.height
-        hudLabel.stringValue = stats.summaryText(logicalWidth: logicalW, logicalHeight: logicalH)
+        hudLabel.stringValue = stats.summaryText(
+            logicalWidth: currentDisplay?.width,
+            logicalHeight: currentDisplay?.height
+        )
     }
 
     private func updateHUDHoverAvoidance(mousePointInCanvas: NSPoint?) {
@@ -551,47 +673,52 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
     private func updateFloatingToolbarVisibility(animated: Bool) {
         let showExpanded = toolbarExpanded || toolbarPinned
-        let apply = {
-            self.floatingToolbar.alphaValue = showExpanded ? 1.0 : 0.0
-            self.revealButton.alphaValue = showExpanded ? 0.0 : 1.0
-        }
         floatingToolbar.isHidden = false
-        revealButton.isHidden = false
+        revealHandle.isHidden = false
         if animated {
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.16
+                ctx.duration = 0.18
                 self.floatingToolbar.animator().alphaValue = showExpanded ? 1.0 : 0.0
-                self.revealButton.animator().alphaValue = showExpanded ? 0.0 : 1.0
+                self.revealHandle.animator().alphaValue = showExpanded ? 0.0 : 1.0
             }, completionHandler: { [weak self] in
                 Task { @MainActor in
                     guard let self else { return }
-                    self.floatingToolbar.isHidden = !(self.toolbarExpanded || self.toolbarPinned)
-                    self.revealButton.isHidden = (self.toolbarExpanded || self.toolbarPinned)
+                    let expanded = self.toolbarExpanded || self.toolbarPinned
+                    self.floatingToolbar.isHidden = !expanded
+                    self.revealHandle.isHidden = expanded
                 }
             })
         } else {
-            apply()
+            floatingToolbar.alphaValue = showExpanded ? 1.0 : 0.0
+            revealHandle.alphaValue = showExpanded ? 0.0 : 1.0
             floatingToolbar.isHidden = !showExpanded
-            revealButton.isHidden = showExpanded
+            revealHandle.isHidden = showExpanded
         }
     }
 
     private func refreshToolbarButtonAppearances() {
-        pinButton.image = NSImage(systemSymbolName: toolbarPinned ? "pin.fill" : "pin", accessibilityDescription: "固定")
-        pinButton.contentTintColor = toolbarPinned ? .controlAccentColor : NSColor.white.withAlphaComponent(0.92)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        pinButton.image = NSImage(systemSymbolName: toolbarPinned ? "pin.fill" : "pin", accessibilityDescription: "固定")?.withSymbolConfiguration(cfg)
+        pinButton.contentTintColor = toolbarPinned ? .systemBlue : NSColor(srgbRed: 244/255, green: 244/255, blue: 245/255, alpha: 0.92)
+        pinButton.isActiveHighlight = toolbarPinned
 
         muteButton.image = NSImage(
             systemSymbolName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
             accessibilityDescription: isMuted ? "静音" : "声音"
-        )
-        muteButton.contentTintColor = isMuted ? NSColor.white.withAlphaComponent(0.75) : .systemGreen
+        )?.withSymbolConfiguration(cfg)
+        muteButton.contentTintColor = isMuted ? NSColor.white.withAlphaComponent(0.72) : .systemGreen
+        muteButton.isActiveHighlight = !isMuted
 
-        captureButton.contentTintColor = captureRequested ? .controlAccentColor : NSColor.white.withAlphaComponent(0.92)
-        hudToggleButton.contentTintColor = showHUD ? .controlAccentColor : NSColor.white.withAlphaComponent(0.6)
+        captureButton.contentTintColor = captureRequested ? .systemBlue : NSColor(srgbRed: 244/255, green: 244/255, blue: 245/255, alpha: 0.92)
+        captureButton.isActiveHighlight = captureRequested
+
+        hudToggleButton.contentTintColor = showHUD ? .systemBlue : NSColor.white.withAlphaComponent(0.55)
+        hudToggleButton.isActiveHighlight = showHUD
+
         fullscreenButton.image = NSImage(
             systemSymbolName: windowFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
             accessibilityDescription: "全屏"
-        )
+        )?.withSymbolConfiguration(cfg)
     }
 
     private func handleDataChannelJSON(_ raw: String) {
@@ -691,30 +818,31 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
                     self.displays = status.displays ?? []
                 }
 
-                let preset = Self.presets[self.selectedPresetIndex]
                 let displayID = self.currentDisplayID
                     ?? status.displays?.first(where: { $0.primary == true })?.id
                     ?? status.displays?.first?.id
                     ?? "main"
                 self.currentDisplayID = displayID
 
+                let wantHEVC = (self.selectedCodec == .hevc) && status.supportsHEVC
                 let offerSDP = try await self.rtcClient.createOffer(
                     hostSupportsHEVC: status.supportsHEVC,
-                    preferHEVC: status.supportsHEVC,
+                    preferHEVC: wantHEVC,
                     includeAudio: self.audioEnabled
                 )
                 if Task.isCancelled { return }
 
+                let bitrateMbps = Self.bitrateOptions[self.selectedBitrateIndex].mbps
                 let answer = try await self.api.sendOffer(
                     ViewerOfferRequest(
                         sdp: offerSDP,
                         displayID: displayID,
-                        fps: preset.fps,
+                        fps: self.selectedFPS,
                         audio: self.audioEnabled,
-                        maxBitrateMbps: preset.maxBitrateMbps,
-                        codec: nil,
-                        preferredCodec: status.supportsHEVC ? "H265" : "H264",
-                        hevcLevel: status.supportsHEVC ? 180 : nil,
+                        maxBitrateMbps: bitrateMbps,
+                        codec: wantHEVC ? "H265" : "H264",
+                        preferredCodec: wantHEVC ? "H265" : "H264",
+                        hevcLevel: wantHEVC ? 180 : nil,
                         clientId: self.clientID,
                         showCursor: false
                     )
@@ -801,7 +929,8 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         }
 
         if let active = currentDisplay {
-            let resHeader = NSMenuItem(title: "分辨率 (\(active.width)×\(active.height))", action: nil, keyEquivalent: "")
+            let suffix = active.isHiDPI ? " HiDPI" : ""
+            let resHeader = NSMenuItem(title: "分辨率 (\(active.width)×\(active.height)\(suffix))", action: nil, keyEquivalent: "")
             resHeader.isEnabled = false
             menu.addItem(resHeader)
 
@@ -810,24 +939,39 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
             menu.addItem(matchItem)
 
             if let modes = active.modes, !modes.isEmpty {
-                menu.addItem(.separator())
-                let sortedModes = modes
-                    .filter { $0.count >= 3 }
-                    .sorted { lhs, rhs in
-                        if lhs[0] != rhs[0] { return lhs[0] > rhs[0] }
-                        if lhs[1] != rhs[1] { return lhs[1] > rhs[1] }
-                        return lhs[2] > rhs[2]
+                let valid = modes.filter { $0.count >= 3 }
+                let sortBySize: ([Int], [Int]) -> Bool = { lhs, rhs in
+                    if lhs[0] != rhs[0] { return lhs[0] > rhs[0] }
+                    return lhs[1] > rhs[1]
+                }
+                let standardModes = valid.filter { $0[2] < 2 }.sorted(by: sortBySize)
+                let hiDPIModes = valid.filter { $0[2] >= 2 }.sorted(by: sortBySize)
+
+                if !standardModes.isEmpty {
+                    menu.addItem(.separator())
+                    for mode in standardModes {
+                        let w = mode[0], h = mode[1]
+                        let item = NSMenuItem(title: "\(w) × \(h)", action: #selector(selectResolutionMenuItem(_:)), keyEquivalent: "")
+                        item.target = self
+                        item.representedObject = DisplayModeMenuToken(displayId: active.id, width: w, height: h, hiDPI: false)
+                        item.state = (w == active.width && h == active.height && !active.isHiDPI) ? .on : .off
+                        menu.addItem(item)
                     }
-                for mode in sortedModes.prefix(16) {
-                    let w = mode[0], h = mode[1], scale = mode[2]
-                    let label = scale >= 2 ? "\(w) × \(h) (HiDPI)" : "\(w) × \(h)"
-                    let item = NSMenuItem(title: label, action: #selector(selectResolutionMenuItem(_:)), keyEquivalent: "")
-                    item.target = self
-                    item.representedObject = DisplayModeMenuToken(displayId: active.id, width: w, height: h, hiDPI: scale >= 2)
-                    if w == active.width && h == active.height {
-                        item.state = .on
+                }
+
+                if !hiDPIModes.isEmpty {
+                    menu.addItem(.separator())
+                    let hiHeader = NSMenuItem(title: "HiDPI", action: nil, keyEquivalent: "")
+                    hiHeader.isEnabled = false
+                    menu.addItem(hiHeader)
+                    for mode in hiDPIModes {
+                        let w = mode[0], h = mode[1]
+                        let item = NSMenuItem(title: "\(w) × \(h) (HiDPI)", action: #selector(selectResolutionMenuItem(_:)), keyEquivalent: "")
+                        item.target = self
+                        item.representedObject = DisplayModeMenuToken(displayId: active.id, width: w, height: h, hiDPI: true)
+                        item.state = (w == active.width && h == active.height && active.isHiDPI) ? .on : .off
+                        menu.addItem(item)
                     }
-                    menu.addItem(item)
                 }
             }
 
@@ -851,15 +995,15 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
               let displayId = sender.representedObject as? String else { return }
         currentDisplayID = displayId
         refreshHUDText()
-        let preset = Self.presets[selectedPresetIndex]
+        let bitrateMbps = Self.bitrateOptions[selectedBitrateIndex].mbps
         Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.api.switchDisplay(
                     sessionID: sessionID,
                     displayId: displayId,
-                    maxBitrateMbps: preset.maxBitrateMbps,
-                    fps: preset.fps
+                    maxBitrateMbps: bitrateMbps,
+                    fps: self.selectedFPS
                 )
                 if let refreshed = try? await self.api.fetchStatus() {
                     await MainActor.run {
@@ -897,7 +1041,8 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
                 await MainActor.run {
                     self.replaceDisplayInfo(updated)
                     self.refreshHUDText()
-                    self.showToast("已切换分辨率为 \(updated.width)×\(updated.height)")
+                    let tag = updated.isHiDPI ? " HiDPI" : ""
+                    self.showToast("已切换分辨率为 \(updated.width)×\(updated.height)\(tag)")
                 }
             } catch {
                 await MainActor.run {
@@ -934,33 +1079,80 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func showQualityMenuAction(_ sender: NSButton) {
         let menu = NSMenu()
-        for (idx, preset) in Self.presets.enumerated() {
-            let item = NSMenuItem(title: preset.title, action: #selector(selectQualityMenuItem(_:)), keyEquivalent: "")
+
+        // 1. Bitrate section
+        for (idx, option) in Self.bitrateOptions.enumerated() {
+            let item = NSMenuItem(title: option.title, action: #selector(selectBitrateMenuItem(_:)), keyEquivalent: "")
             item.target = self
             item.tag = idx
-            item.state = (idx == selectedPresetIndex) ? .on : .off
+            item.state = (idx == selectedBitrateIndex) ? .on : .off
             menu.addItem(item)
         }
+
+        // 2. FPS section
+        menu.addItem(.separator())
+        for fps in Self.fpsOptions {
+            let item = NSMenuItem(title: "\(fps) 帧", action: #selector(selectFPSMenuItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = fps
+            item.state = (fps == selectedFPS) ? .on : .off
+            menu.addItem(item)
+        }
+
+        // 3. Codec section (H.265 default / H.264)
+        menu.addItem(.separator())
+        let hostSupportsHEVC = hostStatus?.supportsHEVC ?? true
+        for codec in [CodecOption.hevc, CodecOption.h264] {
+            let title = (codec == .hevc && !hostSupportsHEVC) ? "\(codec.menuTitle)（被控端不支持）" : codec.menuTitle
+            let item = NSMenuItem(title: title, action: #selector(selectCodecMenuItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = codec.rawValue
+            item.isEnabled = (codec == .h264) || hostSupportsHEVC
+            item.state = (codec == selectedCodec) ? .on : .off
+            menu.addItem(item)
+        }
+
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 6), in: sender)
     }
 
-    @objc private func selectQualityMenuItem(_ sender: NSMenuItem) {
+    @objc private func selectBitrateMenuItem(_ sender: NSMenuItem) {
         let idx = sender.tag
-        guard idx >= 0 && idx < Self.presets.count else { return }
-        selectedPresetIndex = idx
+        guard idx >= 0 && idx < Self.bitrateOptions.count else { return }
+        selectedBitrateIndex = idx
+        applyCurrentStreamSettings(toast: "传输速率已切换：\(Self.bitrateOptions[idx].title)")
+    }
+
+    @objc private func selectFPSMenuItem(_ sender: NSMenuItem) {
+        let fps = sender.tag
+        guard Self.fpsOptions.contains(fps) else { return }
+        selectedFPS = fps
+        applyCurrentStreamSettings(toast: "帧率已切换：\(fps) 帧")
+    }
+
+    @objc private func selectCodecMenuItem(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let codec = CodecOption(rawValue: raw),
+              codec != selectedCodec else { return }
+        selectedCodec = codec
+        showToast("正在切换编码为 \(codec.menuTitle)…")
+        startConnectionFlow()
+    }
+
+    private func applyCurrentStreamSettings(toast: String) {
         guard let sessionID = currentSessionID else { return }
-        let preset = Self.presets[idx]
+        let bitrateMbps = Self.bitrateOptions[selectedBitrateIndex].mbps
+        let fps = selectedFPS
         Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.api.updateStream(
                     sessionID: sessionID,
-                    maxBitrateMbps: preset.maxBitrateMbps,
+                    maxBitrateMbps: bitrateMbps,
                     updateBitrate: true,
-                    fps: preset.fps
+                    fps: fps
                 )
                 await MainActor.run {
-                    self.showToast("画质已切换：\(preset.title)")
+                    self.showToast(toast)
                 }
             } catch {
                 await MainActor.run {
