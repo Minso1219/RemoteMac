@@ -501,7 +501,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate, 
                         preferredCodec: status.supportsHEVC ? "H265" : "H264",
                         hevcLevel: status.supportsHEVC ? 180 : nil,
                         clientId: self.clientID,
-                        showCursor: true
+                        showCursor: false
                     )
                 )
                 if Task.isCancelled { return }

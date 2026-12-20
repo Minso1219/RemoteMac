@@ -153,8 +153,14 @@ final class RemoteVideoCanvasView: NSView {
         Self.cursor(for: currentCursorShape).set()
     }
 
+    private static let invisibleCursor: NSCursor = {
+        let img = NSImage(size: NSSize(width: 1, height: 1))
+        return NSCursor(image: img, hotSpot: .zero)
+    }()
+
     static func cursor(for shape: String) -> NSCursor {
         switch shape {
+        case "none": return invisibleCursor
         case "text": return .iBeam
         case "pointer": return .pointingHand
         case "crosshair": return .crosshair
