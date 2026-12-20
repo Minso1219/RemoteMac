@@ -477,8 +477,11 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate, 
                 }
 
                 let preset = Self.presets[self.selectedPresetIndex]
-                let displayId = self.currentDisplayID ?? status.displays?.first(where: { $0.primary == true })?.id ?? status.displays?.first?.id
-                self.currentDisplayID = displayId
+                let displayID = self.currentDisplayID
+                    ?? status.displays?.first(where: { $0.primary == true })?.id
+                    ?? status.displays?.first?.id
+                    ?? "main"
+                self.currentDisplayID = displayID
 
                 let offerSDP = try await self.rtcClient.createOffer(
                     hostSupportsHEVC: status.supportsHEVC,
@@ -490,8 +493,9 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate, 
                 let answer = try await self.api.sendOffer(
                     ViewerOfferRequest(
                         sdp: offerSDP,
-                        displayId: displayId,
+                        displayID: displayID,
                         fps: preset.fps,
+                        audio: self.audioEnabled,
                         maxBitrateMbps: preset.maxBitrateMbps,
                         codec: nil,
                         preferredCodec: status.supportsHEVC ? "H265" : "H264",

@@ -28,8 +28,9 @@ struct ViewerHostStatus: Decodable, Sendable {
 
 struct ViewerOfferRequest: Encodable, Sendable {
     let sdp: String
-    let displayId: String?
-    let fps: Int?
+    let displayID: String
+    let fps: Int
+    let audio: Bool
     let maxBitrateMbps: Int?
     let codec: String?
     let preferredCodec: String?
