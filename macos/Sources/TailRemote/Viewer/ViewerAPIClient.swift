@@ -8,6 +8,8 @@ struct ViewerDisplayInfo: Decodable, Equatable, Sendable {
     let primary: Bool?
     let isVirtual: Bool?
     let hdr: Bool?
+    let canRestore: Bool?
+    let modes: [[Int]]?
 
     var displayName: String {
         if let name, !name.isEmpty { return name }
@@ -218,6 +220,36 @@ final class ViewerAPIClient: @unchecked Sendable {
             body: body,
             contentType: "application/json"
         )
+    }
+
+    func setDisplayMode(
+        displayId: String,
+        width: Int,
+        height: Int,
+        hiDPI: Bool
+    ) async throws -> ViewerDisplayInfo {
+        let encodedID = encodePathSegment(displayId)
+        let payload: [String: Any] = ["width": width, "height": height, "hiDPI": hiDPI]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let data = try await send(
+            path: "/api/displays/\(encodedID)/mode",
+            method: "POST",
+            body: body,
+            contentType: "application/json"
+        )
+        return try JSONDecoder().decode(ViewerDisplayInfo.self, from: data)
+    }
+
+    func restoreDisplayMode(displayId: String) async throws -> ViewerDisplayInfo {
+        let encodedID = encodePathSegment(displayId)
+        let body = try JSONSerialization.data(withJSONObject: ["restore": true])
+        let data = try await send(
+            path: "/api/displays/\(encodedID)/mode",
+            method: "POST",
+            body: body,
+            contentType: "application/json"
+        )
+        return try JSONDecoder().decode(ViewerDisplayInfo.self, from: data)
     }
 
     func fetchClipboard() async throws -> RemoteClipboardResponse {

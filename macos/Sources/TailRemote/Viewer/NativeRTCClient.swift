@@ -10,9 +10,15 @@ struct ViewerRTCStats: Equatable, Sendable {
     var height: Int = 0
 
     var summaryText: String {
+        summaryText(logicalWidth: nil, logicalHeight: nil)
+    }
+
+    func summaryText(logicalWidth: Int?, logicalHeight: Int?) -> String {
         var parts: [String] = []
-        if width > 0 && height > 0 {
-            parts.append("\(width)×\(height)")
+        let displayW = (logicalWidth ?? 0) > 0 ? logicalWidth! : width
+        let displayH = (logicalHeight ?? 0) > 0 ? logicalHeight! : height
+        if displayW > 0 && displayH > 0 {
+            parts.append("\(displayW)×\(displayH)")
         }
         parts.append("\(fps) fps")
         if let rttMs {

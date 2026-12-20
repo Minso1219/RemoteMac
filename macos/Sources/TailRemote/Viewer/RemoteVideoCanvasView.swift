@@ -23,6 +23,8 @@ final class RemoteVideoCanvasView: NSView {
     var onPasteShortcut: (() -> Void)?
     var onFirstFrame: (() -> Void)?
     var onFilesDropped: (([URL], Double, Double) -> Void)?
+    var onLocalMouseLocation: ((NSPoint?) -> Void)?
+    var onCanvasClicked: (() -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -137,7 +139,7 @@ final class RemoteVideoCanvasView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect, .cursorUpdate],
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect, .cursorUpdate],
             owner: self,
             userInfo: nil
         )
@@ -180,11 +182,16 @@ final class RemoteVideoCanvasView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        onLocalMouseLocation?(convert(event.locationInWindow, from: nil))
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastHoverSentAt >= 0.002 else { return }
         lastHoverSentAt = now
         guard let pt = normalizedPoint(for: event.locationInWindow) else { return }
         onMouseMove?(pt.x, pt.y, modifiers(from: event), false)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onLocalMouseLocation?(nil)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -202,6 +209,7 @@ final class RemoteVideoCanvasView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        onCanvasClicked?()
         guard let pt = normalizedPoint(for: event.locationInWindow) else { return }
         onMouseButton?(true, 0, pt.x, pt.y, modifiers(from: event))
     }
