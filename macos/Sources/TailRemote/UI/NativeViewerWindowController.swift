@@ -51,11 +51,11 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate, 
     }
 
     private static let presets: [StreamPreset] = [
-        StreamPreset(title: "Auto · 60 FPS", maxBitrateMbps: 24, fps: 60),
-        StreamPreset(title: "流畅 · 30 FPS (8M)", maxBitrateMbps: 8, fps: 30),
-        StreamPreset(title: "高清 · 60 FPS (20M)", maxBitrateMbps: 20, fps: 60),
-        StreamPreset(title: "超清 · 60 FPS (40M)", maxBitrateMbps: 40, fps: 60),
-        StreamPreset(title: "高刷 · 120 FPS (45M)", maxBitrateMbps: 45, fps: 120)
+        StreamPreset(title: "Auto · 60 FPS (40M)", maxBitrateMbps: 40, fps: 60),
+        StreamPreset(title: "流畅 · 30 FPS (12M)", maxBitrateMbps: 12, fps: 30),
+        StreamPreset(title: "高清 · 60 FPS (25M)", maxBitrateMbps: 25, fps: 60),
+        StreamPreset(title: "超清 · 60 FPS (45M)", maxBitrateMbps: 45, fps: 60),
+        StreamPreset(title: "高刷 · 120 FPS (50M)", maxBitrateMbps: 50, fps: 120)
     ]
 
     private let peerID: String
@@ -499,6 +499,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate, 
                         maxBitrateMbps: preset.maxBitrateMbps,
                         codec: nil,
                         preferredCodec: status.supportsHEVC ? "H265" : "H264",
+                        hevcLevel: status.supportsHEVC ? 180 : nil,
                         clientId: self.clientID,
                         showCursor: true
                     )

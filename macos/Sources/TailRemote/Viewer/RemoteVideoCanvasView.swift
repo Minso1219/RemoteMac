@@ -92,6 +92,21 @@ final class RemoteVideoCanvasView: NSView {
         super.layout()
         layoutVideoView()
         dropHighlightLayer.frame = bounds
+        syncBackingScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncBackingScale()
+    }
+
+    private func syncBackingScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        layer?.contentsScale = scale
+        videoView.layer?.contentsScale = scale
+        for subview in videoView.subviews {
+            subview.layer?.contentsScale = scale
+        }
     }
 
     private func layoutVideoView() {

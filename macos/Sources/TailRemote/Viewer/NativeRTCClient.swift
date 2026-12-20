@@ -196,13 +196,79 @@ final class NativeRTCClient: NSObject, RTCPeerConnectionDelegate, RTCDataChannel
         }
 
         let offer = try await pc.offer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil))
+        let upgradedSDP = Self.upgradeVideoLevels(in: offer.sdp)
         lock.withLock { gatheringComplete = false }
-        try await pc.setLocalDescription(offer)
+        do {
+            try await pc.setLocalDescription(RTCSessionDescription(type: .offer, sdp: upgradedSDP))
+        } catch {
+            try await pc.setLocalDescription(offer)
+        }
         await waitForGathering(timeoutSeconds: 2.5)
         guard let localSDP = pc.localDescription?.sdp else {
             throw NSError(domain: "NativeRTCClient", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing local offer SDP."])
         }
-        return localSDP
+        return Self.upgradeVideoLevels(in: localSDP)
+    }
+
+    /// Upgrades default WebRTC SDP H.264/H.265 codec levels (often 3.1 / 720p) to Level 5.2 / 6.0
+    /// so the TailRemote host captures at full native resolution on Apple Silicon VideoToolbox.
+    static func upgradeVideoLevels(in sdp: String) -> String {
+        let separator = sdp.contains("\r\n") ? "\r\n" : "\n"
+        let lines = sdp.components(separatedBy: separator)
+        var hevcPTs = Set<String>()
+        for line in lines where line.hasPrefix("a=rtpmap:") {
+            let body = line.dropFirst("a=rtpmap:".count)
+            let parts = body.split(separator: " ", maxSplits: 1)
+            if parts.count == 2 {
+                let codecPart = parts[1].uppercased()
+                if codecPart.hasPrefix("H265/") || codecPart.hasPrefix("HEVC/") {
+                    hevcPTs.insert(String(parts[0]))
+                }
+            }
+        }
+
+        let h264Regex = try? NSRegularExpression(pattern: #"profile-level-id=([0-9a-fA-F]{4})([0-9a-fA-F]{2})\b"#)
+        let hevcLevelRegex = try? NSRegularExpression(pattern: #"\blevel-id=(\d+)\b"#, options: .caseInsensitive)
+
+        let updated = lines.map { line -> String in
+            guard line.hasPrefix("a=fmtp:") else { return line }
+            let body = line.dropFirst("a=fmtp:".count)
+            let parts = body.split(separator: " ", maxSplits: 1)
+            let pt = parts.first.map(String.init) ?? ""
+
+            if hevcPTs.contains(pt) {
+                let nsLine = line as NSString
+                let range = NSRange(location: 0, length: nsLine.length)
+                if let match = hevcLevelRegex?.firstMatch(in: line, range: range),
+                   let valRange = Range(match.range(at: 1), in: line),
+                   let currentLevel = Int(line[valRange]) {
+                    if currentLevel < 180 {
+                        return hevcLevelRegex!.stringByReplacingMatches(in: line, range: range, withTemplate: "level-id=180")
+                    }
+                    return line
+                }
+                return "\(line);level-id=180"
+            }
+
+            if line.contains("packetization-mode=1"), let h264Regex {
+                let nsLine = line as NSString
+                let range = NSRange(location: 0, length: nsLine.length)
+                if let match = h264Regex.firstMatch(in: line, range: range),
+                   let prefixRange = Range(match.range(at: 1), in: line),
+                   let levelRange = Range(match.range(at: 2), in: line),
+                   let levelByte = UInt8(line[levelRange], radix: 16),
+                   levelByte < 0x34 {
+                    let prefix = String(line[prefixRange])
+                    return h264Regex.stringByReplacingMatches(
+                        in: line,
+                        range: range,
+                        withTemplate: "profile-level-id=\(prefix)34"
+                    )
+                }
+            }
+            return line
+        }
+        return updated.joined(separator: separator)
     }
 
     func createAudioRenegotiationOffer() async throws -> String {

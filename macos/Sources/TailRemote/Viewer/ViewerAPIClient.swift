@@ -34,6 +34,7 @@ struct ViewerOfferRequest: Encodable, Sendable {
     let maxBitrateMbps: Int?
     let codec: String?
     let preferredCodec: String?
+    let hevcLevel: Int?
     let clientId: String
     let showCursor: Bool?
 }
