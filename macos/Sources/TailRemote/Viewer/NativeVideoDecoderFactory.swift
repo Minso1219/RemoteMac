@@ -176,8 +176,10 @@ final class NativeVideoToolboxHEVCDecoder: NSObject, RTCVideoDecoder {
             }
         }
         guard status == noErr, let formatDesc else { return false }
+        // WebRTC's RTCMTLNV12Renderer expects full-range NV12 (420f), matching RTCVideoDecoderH264.
+        // Requesting FullRange here lets VideoToolbox expand video-range (16..235) to 0..255 in hardware.
         let destAttrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
             kCVPixelBufferMetalCompatibilityKey: true
         ]
         var newSession: VTDecompressionSession?
