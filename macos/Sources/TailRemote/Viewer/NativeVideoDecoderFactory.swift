@@ -4,8 +4,8 @@ import Foundation
 import VideoToolbox
 import WebRTC
 
-/// Native Apple Silicon VideoToolbox HEVC (H.265) decoder that outputs Metal-compatible CVPixelBuffers
-/// directly into RTCMTLNSVideoView with zero CPU copy.
+/// Native Apple Silicon VideoToolbox HEVC (H.265) decoder that outputs IOSurface-backed CVPixelBuffers
+/// for display with zero CPU copy.
 final class NativeVideoToolboxHEVCDecoder: NSObject, RTCVideoDecoder {
     private var callback: RTCVideoDecoderCallback?
     private var formatDescription: CMVideoFormatDescription?
@@ -176,11 +176,11 @@ final class NativeVideoToolboxHEVCDecoder: NSObject, RTCVideoDecoder {
             }
         }
         guard status == noErr, let formatDesc else { return false }
-        // WebRTC's RTCMTLNV12Renderer expects full-range NV12 (420f), matching RTCVideoDecoderH264.
-        // Requesting FullRange here lets VideoToolbox expand video-range (16..235) to 0..255 in hardware.
+        // AVSampleBufferDisplayLayer renders 420v natively and uses the stream's VUI color
+        // metadata for ColorSync conversion without expanding the range in the decoder.
         let destAttrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-            kCVPixelBufferMetalCompatibilityKey: true
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferIOSurfacePropertiesKey: [:]
         ]
         var newSession: VTDecompressionSession?
         let createStatus = VTDecompressionSessionCreate(

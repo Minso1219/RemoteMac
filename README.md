@@ -4,8 +4,8 @@
 
 ## 核心特性
 
-- **纯原生 VideoToolbox + Metal 远控观看窗口**：
-  - 移除 `WKWebView`，直接通过原生 `WebRTC.xcframework`（`RTCPeerConnection` + `RTCMTLNSVideoView`）硬件解码并零拷贝 Metal 上屏。
+- **纯原生 VideoToolbox + AVSampleBufferDisplayLayer 远控观看窗口**：
+  - 移除 `WKWebView`，直接通过原生 `WebRTC.xcframework`（`RTCPeerConnection` + `AVSampleBufferDisplayLayer`）硬件解码并经 ColorSync 零拷贝原色上屏。
   - 保留 `web/` 静态资源供外部浏览器 / 手机临时访问。
 - **与 `MacRemote` / `TailRemote` 双向协议互通**：
   - 共用默认端口 `7444` 与 Bonjour 服务 `_tailremote._tcp.`，可直接互连。

@@ -4,7 +4,7 @@ import WebRTC
 
 @MainActor
 final class RemoteVideoCanvasView: NSView {
-    private let videoView = RTCMTLNSVideoView(frame: .zero)
+    private let videoView = SampleBufferVideoView(frame: .zero)
     private let frameObserver = VideoFrameSizeObserver()
     private let dropHighlightLayer = CALayer()
     private var attachedTrack: RTCVideoTrack?
@@ -74,6 +74,7 @@ final class RemoteVideoCanvasView: NSView {
             track.remove(frameObserver)
         }
         attachedTrack = nil
+        videoView.clear()
     }
 
     func setCursorShape(_ shape: String) {
@@ -106,6 +107,7 @@ final class RemoteVideoCanvasView: NSView {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         layer?.contentsScale = scale
         videoView.layer?.contentsScale = scale
+        videoView.displayLayer.contentsScale = scale
         for subview in videoView.subviews {
             subview.layer?.contentsScale = scale
         }

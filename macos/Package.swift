@@ -108,7 +108,8 @@ packageTargets.append(contentsOf: [
             .linkedFramework("VideoToolbox"),
             .linkedFramework("CoreMedia"),
             .linkedFramework("CoreVideo"),
-            .linkedFramework("AudioToolbox")
+            .linkedFramework("AudioToolbox"),
+            .linkedFramework("AVFoundation")
         ]
     ),
     .testTarget(name: "HostHTTPServerTests", dependencies: ["TailRemote"])
