@@ -57,6 +57,7 @@ final class StatusBadgeAppearanceTests: XCTestCase {
             displayError: nil,
             screenRecording: true,
             accessibility: true,
+            fullDiskAccess: true,
             launchAtLogin: false,
             lockScreenAccess: false,
             connections: connections,
@@ -79,7 +80,6 @@ final class StatusBadgeAppearanceTests: XCTestCase {
             directTokenCopied: false,
             shareTab: .direct,
             aiCopiedTarget: nil,
-            updaterState: .idle,
             appVersion: "2.2.0"
         )
     }

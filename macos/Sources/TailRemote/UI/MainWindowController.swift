@@ -86,20 +86,15 @@ final class MainWindowController: NSObject {
             window = win
             fitWindowHeight(to: controller.naturalContentHeight())
         }
-        #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-        let uiTestMode = UITestHarness.isEnabled(CommandLine.arguments)
-        #else
-        let uiTestMode = false
-        #endif
-        if !uiTestMode { model.refreshLocal() }
+        model.refreshLocal()
         (window?.contentViewController as? HubViewController)?.render(model.makeState())
         suppressNextBecomeKeyRefresh = !shouldRefresh && !(window?.isKeyWindow ?? false)
         NSApp.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
         window?.repositionTrafficLights()
         NSApp.activate(ignoringOtherApps: true)
-        if !uiTestMode { startPolling() }
-        if shouldRefresh && !uiTestMode {
+        startPolling()
+        if shouldRefresh {
             model.refreshPeers()
         }
     }
@@ -113,9 +108,6 @@ final class MainWindowController: NSObject {
     }
 
     @objc private func windowDidBecomeKey(_ notification: Notification) {
-        #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-        if UITestHarness.isEnabled(CommandLine.arguments) { return }
-        #endif
         model.refreshLocal()
         if suppressNextBecomeKeyRefresh {
             suppressNextBecomeKeyRefresh = false

@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 /// Manages bidirectional clipboard sync and tokenized file transfers on macOS.
 @MainActor
 final class PlatformTransfer {
-    struct DownloadEntry {
+    struct DownloadEntry: Sendable {
         let url: URL
         let name: String
         let size: Int64
@@ -52,7 +52,7 @@ final class PlatformTransfer {
             guard timer == nil else { return }
             lastChangeCount = pasteboard.changeCount
             timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.pollPasteboard() }
+                Task { @MainActor in self?.pollPasteboard(asyncFileScan: true) }
             }
         } else {
             timer?.invalidate()
@@ -540,66 +540,57 @@ final class PlatformTransfer {
         ) != nil
     }
 
-    func pollPasteboard() {
-        let pb = pasteboard
-        let current = pb.changeCount
-        guard current != lastChangeCount else { return }
-        lastChangeCount = current
-
-        // Check for copied file URLs first (Finder ⌘C).
-        if isConcealedPasteboard(pb) {
-            return
-        }
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            let maxClipboardExportFiles = 16
-            let maxScanUrls = 64
-            let maxDownloadEntries = 64
-            var exported: [(token: String, entry: DownloadEntry)] = []
-            for url in urls.prefix(maxScanUrls) {
-                if exported.count >= maxClipboardExportFiles { break }
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue,
-                   let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                   let size = attrs[.size] as? Int64, size > 0 {
-                    let token = UUID().uuidString
-                    let entry = DownloadEntry(url: url, name: url.lastPathComponent, size: size)
-                    exported.append((token: token, entry: entry))
-                }
-            }
-            if let first = exported.first {
-                for item in exported {
-                    while downloadOrder.count >= maxDownloadEntries {
-                        let oldest = downloadOrder.removeFirst()
-                        downloads.removeValue(forKey: oldest)
-                    }
-                    downloads[item.token] = item.entry
-                    downloadOrder.append(item.token)
-                }
-                var payload: [String: Any] = [
-                    "type": "clipboard-file",
-                    "name": first.entry.name,
-                    "size": first.entry.size,
-                    "token": first.token,
-                ]
-                if exported.count > 1 {
-                    payload["files"] = exported.map { item -> [String: Any] in
-                        ["name": item.entry.name, "size": item.entry.size, "token": item.token]
-                    }
-                }
-                emit(payload)
-                return
+    private nonisolated static func scanExportableFiles(
+        _ urls: [URL],
+        maxScanUrls: Int = 64,
+        maxClipboardExportFiles: Int = 16
+    ) -> [(token: String, entry: DownloadEntry)] {
+        var exported: [(token: String, entry: DownloadEntry)] = []
+        for url in urls.prefix(maxScanUrls) {
+            if exported.count >= maxClipboardExportFiles { break }
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue,
+               let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? Int64, size > 0 {
+                let token = UUID().uuidString
+                let entry = DownloadEntry(url: url, name: url.lastPathComponent, size: size)
+                exported.append((token: token, entry: entry))
             }
         }
+        return exported
+    }
 
-        // Preserve images, rich HTML containing media, and non-text clipboards without downgrading to plain text.
-        let types = pb.types ?? []
-        let hasImageOrAttachment = types.contains { type in
-            type == .png || type == .tiff || type == .pdf || type == .rtfd ||
-            UTType(type.rawValue)?.conforms(to: .image) == true
+    private func publishExportedFiles(_ exported: [(token: String, entry: DownloadEntry)]) {
+        guard let first = exported.first else { return }
+        let maxDownloadEntries = 64
+        for item in exported {
+            while downloadOrder.count >= maxDownloadEntries {
+                let oldest = downloadOrder.removeFirst()
+                downloads.removeValue(forKey: oldest)
+            }
+            downloads[item.token] = item.entry
+            downloadOrder.append(item.token)
         }
-        let htmlHasMedia = !hasImageOrAttachment && (pb.string(forType: .html).map(Self.htmlContainsMedia) == true)
-        let text = pb.string(forType: .string)
+        var payload: [String: Any] = [
+            "type": "clipboard-file",
+            "name": first.entry.name,
+            "size": first.entry.size,
+            "token": first.token,
+        ]
+        if exported.count > 1 {
+            payload["files"] = exported.map { item -> [String: Any] in
+                ["name": item.entry.name, "size": item.entry.size, "token": item.token]
+            }
+        }
+        emit(payload)
+    }
+
+    private func publishNonFileClipboard(
+        types: [NSPasteboard.PasteboardType],
+        hasImageOrAttachment: Bool,
+        htmlHasMedia: Bool,
+        text: String?
+    ) {
         let hasNonEmptyText = text.map { !$0.isEmpty } ?? false
         if hasImageOrAttachment || htmlHasMedia || (!types.isEmpty && !hasNonEmptyText) {
             emit(["type": "clipboard-rich"])
@@ -614,6 +605,64 @@ final class PlatformTransfer {
                 emit(["type": "clipboard-text", "fetch": true])
             }
         }
+    }
+
+    func pollPasteboard(asyncFileScan: Bool = false) {
+        let pb = pasteboard
+        let current = pb.changeCount
+        guard current != lastChangeCount else { return }
+        lastChangeCount = current
+
+        // Check for copied file URLs first (Finder ⌘C).
+        if isConcealedPasteboard(pb) {
+            return
+        }
+        let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+
+        // Snapshot non-file pasteboard data on the main thread in case file scanning runs off-thread.
+        let types = pb.types ?? []
+        let hasImageOrAttachment = types.contains { type in
+            type == .png || type == .tiff || type == .pdf || type == .rtfd ||
+            UTType(type.rawValue)?.conforms(to: .image) == true
+        }
+        let htmlHasMedia = !hasImageOrAttachment && (pb.string(forType: .html).map(Self.htmlContainsMedia) == true)
+        let text = pb.string(forType: .string)
+
+        if !urls.isEmpty {
+            if asyncFileScan {
+                // Run FileManager checks off the main thread so macOS TCC prompts (e.g. Desktop/Documents)
+                // never block the host UI or remote screen stream.
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    let exported = Self.scanExportableFiles(urls)
+                    DispatchQueue.main.async {
+                        guard let self, self.lastChangeCount == current else { return }
+                        if !exported.isEmpty {
+                            self.publishExportedFiles(exported)
+                        } else {
+                            self.publishNonFileClipboard(
+                                types: types,
+                                hasImageOrAttachment: hasImageOrAttachment,
+                                htmlHasMedia: htmlHasMedia,
+                                text: text
+                            )
+                        }
+                    }
+                }
+                return
+            }
+            let exported = Self.scanExportableFiles(urls)
+            if !exported.isEmpty {
+                publishExportedFiles(exported)
+                return
+            }
+        }
+
+        publishNonFileClipboard(
+            types: types,
+            hasImageOrAttachment: hasImageOrAttachment,
+            htmlHasMedia: htmlHasMedia,
+            text: text
+        )
     }
 
     private func emit(_ payload: [String: Any]) {

@@ -49,12 +49,6 @@ final class HostController {
         transfer.onClipboardEvent = { [weak engine] json in
             engine?.broadcast(json)
         }
-        AppUpdater.shared.onStateChanged = { [weak engine] update in
-            if let data = try? JSONSerialization.data(withJSONObject: ["type": "host-update-state", "update": update]),
-               let json = String(data: data, encoding: .utf8) {
-                engine?.broadcast(json)
-            }
-        }
         return engine
     }()
 
@@ -270,11 +264,6 @@ final class HostController {
         case ("POST", "/api/control-state"):
             media.endViewers(address: req.clientIP)
             return ["viewing": false]
-        case ("POST", "/api/update/install"):
-            guard AppUpdater.shared.installAvailableForRemote() else {
-                throw PlatformError("No update available.", status: 409)
-            }
-            return ["update": AppUpdater.shared.remoteStatusPayload()]
         case ("DELETE", let p) where p.hasPrefix("/api/sessions/"):
             let sessionID = String(p.dropFirst("/api/sessions/".count))
             try authorizeSessionAccess(req, sessionID: sessionID)
@@ -303,7 +292,6 @@ final class HostController {
             "connections": media.sessionCount, "sessions": sessions,
             "displays": displays.list(),
             "codecs": media.supportedCodecs, "localSettings": req.local,
-            "update": AppUpdater.shared.remoteStatusPayload(),
             "direct": directStatusPayload(includeToken: req.local),
             "lan": localLANs.map(\.dictionary)
         ]
@@ -684,14 +672,6 @@ final class HostController {
                 response = buildStatusPayload(req, sessions: sessions)
             case ("POST", "/api/wake"):
                 response = try await handleWake(req)
-            case ("POST", "/api/update/check"):
-                guard req.local else { throw PlatformError("Local access required.", status: 403) }
-                let checkError: String? = await withCheckedContinuation { cont in
-                    AppUpdater.shared.checkForUpdates(manual: true, showAlerts: false) { cont.resume(returning: $0) }
-                }
-                var payload: [String: Any] = ["ok": checkError == nil, "update": AppUpdater.shared.remoteStatusPayload()]
-                if let checkError { payload["error"] = checkError }
-                response = payload
             case ("POST", "/api/direct"):
                 let parsed = try parseDirectPost(req)
                 _ = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<DirectNetworkConfig, Error>) in

@@ -76,10 +76,6 @@ final class LocalManagementAuthTests: XCTestCase {
             try send(port: port, path: "/api/direct", method: "POST", headers: ["Origin": origin], body: Data("{}".utf8)).status,
             403
         )
-        XCTAssertEqual(
-            try send(port: port, path: "/api/update/check", method: "POST", headers: ["Origin": origin], body: Data("{}".utf8)).status,
-            403
-        )
 
         // Wrong header -> 403.
         let wrongKey = String(repeating: "0", count: LocalKeyStore.keyHexLength)

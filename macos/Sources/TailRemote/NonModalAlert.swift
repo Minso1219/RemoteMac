@@ -130,26 +130,6 @@ final class NonModalAlert: NSObject {
         DispatchQueue.main.async { _ = retainedAlert }
     }
 
-    #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-    static func activeAlert(tag: String) -> NSAlert? {
-        active.first(where: { $0.tag == tag })?.alert
-    }
-
-    @discardableResult
-    static func clickButton(tag: String, index: Int) -> Bool {
-        guard let controller = active.first(where: { $0.tag == tag }),
-              index >= 0, index < controller.alert.buttons.count else {
-            return false
-        }
-        controller.buttonClicked(controller.alert.buttons[index])
-        return true
-    }
-
-    static func dismiss(tag: String) {
-        active.first(where: { $0.tag == tag })?.finish(.cancel)
-    }
-    #endif
-
     deinit {
         NotificationCenter.default.removeObserver(self)
     }

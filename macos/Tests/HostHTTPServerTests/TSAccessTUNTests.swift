@@ -193,6 +193,7 @@ final class TSAccessTUNTests: XCTestCase {
                 displayError: nil,
                 screenRecording: true,
                 accessibility: true,
+                fullDiskAccess: true,
                 launchAtLogin: false,
                 lockScreenAccess: false,
                 connections: 0,
@@ -215,7 +216,6 @@ final class TSAccessTUNTests: XCTestCase {
                 directTokenCopied: false,
                 shareTab: .tailscale,
                 aiCopiedTarget: nil,
-                updaterState: .idle,
                 appVersion: "2.1.0"
             )
         }

@@ -13,9 +13,9 @@ final class RemoteFilePromiseProvider: NSFilePromiseProvider {
 
     init(remoteFile: RemoteClipboardFile, delegate: NSFilePromiseProviderDelegate) {
         self.remoteFile = remoteFile
-        let ext = (remoteFile.name as NSString).pathExtension
-        let utType = UTType(filenameExtension: ext) ?? .data
-        super.init(fileType: utType.identifier, delegate: delegate)
+        super.init()
+        self.fileType = Self.inferredUTTypeIdentifier(for: remoteFile.name)
+        self.delegate = delegate
     }
 
     static func inferredUTTypeIdentifier(for filename: String) -> String {

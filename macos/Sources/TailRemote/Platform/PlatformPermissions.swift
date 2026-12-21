@@ -1,10 +1,24 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import ScreenCaptureKit
 
 enum PlatformPermissions {
+    static func hasFullDiskAccess() -> Bool {
+        let fd = Darwin.open("/Library/Application Support/com.apple.TCC/TCC.db", O_RDONLY)
+        if fd >= 0 {
+            Darwin.close(fd)
+            return true
+        }
+        return false
+    }
+
     static func status() -> [String: Bool] {
-        ["screen": CGPreflightScreenCaptureAccess(), "control": AXIsProcessTrusted()]
+        [
+            "screen": CGPreflightScreenCaptureAccess(),
+            "control": AXIsProcessTrusted(),
+            "fullDisk": hasFullDiskAccess()
+        ]
     }
 
     private static let screenPromptedKey = "TailRemote.screenPermissionPrompted"
@@ -28,6 +42,10 @@ enum PlatformPermissions {
                 return AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
             }
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+            return false
+        case "fullDisk":
+            if hasFullDiskAccess() { return true }
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
             return false
         default:
             return false

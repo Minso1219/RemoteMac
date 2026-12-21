@@ -372,6 +372,7 @@ struct PermissionsBanner {
     private let resetButton = ModernButton(variant: .secondary, compact: true, title: AppLanguage.shared.t("perm.resetRelaunch"))
     private let screenRow: PermissionRow
     private let accessRow: PermissionRow
+    private let fullDiskRow: PermissionRow
 
     init(
         onRequestPermission: @escaping (String) -> Void,
@@ -387,6 +388,7 @@ struct PermissionsBanner {
         )
         self.screenRow = PermissionRow(icon: "record.circle") { onRequestPermission("screen") }
         self.accessRow = PermissionRow(icon: "cursorarrow.click.2") { onRequestPermission("control") }
+        self.fullDiskRow = PermissionRow(icon: "folder.fill") { onRequestPermission("fullDisk") }
         resetButton.onClick = onResetPermissions
         resetButton.setContentHuggingPriority(.required, for: .horizontal)
         resetButton.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -394,7 +396,13 @@ struct PermissionsBanner {
         let headerSpacer = HubTheme.makeSpacer(minWidth: 8, priority: .init(1))
         let headerRow = HubTheme.makeStack([headerBadge.view, headerTitle, headerSpacer, resetButton], orientation: .horizontal, alignment: .centerY, spacing: 8)
         let innerCard = HubTheme.makeCard(cornerRadius: 11, hasShadow: false)
-        let rowsStack = HubTheme.makeStack([screenRow.view, HubTheme.makeDivider(alpha: 0.45, leadingInset: 48), accessRow.view], orientation: .vertical, alignment: .width)
+        let rowsStack = HubTheme.makeStack([
+            screenRow.view,
+            HubTheme.makeDivider(alpha: 0.45, leadingInset: 48),
+            accessRow.view,
+            HubTheme.makeDivider(alpha: 0.45, leadingInset: 48),
+            fullDiskRow.view
+        ], orientation: .vertical, alignment: .width)
         innerCard.addSubview(rowsStack)
         rowsStack.pinEdges(to: innerCard)
 
@@ -420,6 +428,14 @@ struct PermissionsBanner {
             subtitle: lang.t("perm.accessibilityDesc"),
             granted: state.accessibility,
             primaryCTA: state.screenRecording && !state.accessibility,
+            grantedLabel: lang.t("perm.granted"),
+            grantLabel: lang.t("perm.grant")
+        )
+        fullDiskRow.update(
+            title: lang.t("perm.fullDiskName"),
+            subtitle: lang.t("perm.fullDiskDesc"),
+            granted: state.fullDiskAccess,
+            primaryCTA: state.screenRecording && state.accessibility && !state.fullDiskAccess,
             grantedLabel: lang.t("perm.granted"),
             grantLabel: lang.t("perm.grant")
         )

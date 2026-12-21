@@ -29,13 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let host = HostController()
     private let lanAdvertiser = LANAdvertiser()
     private let lanBrowser = LANBrowser()
-    private let updater: AppUpdater
     var statusItem: NSStatusItem!
-
-    init(updater: AppUpdater? = nil) {
-        self.updater = updater ?? .shared
-        super.init()
-    }
     private var server: HostHTTPServer!
     private var startupError: String?
     private var peers: [DesktopPeer] = []
@@ -88,12 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.installMainMenu(on: NSApp)
-        #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-        let uiTestMode = UITestHarness.isEnabled(CommandLine.arguments)
-        #else
-        let uiTestMode = false
-        #endif
-        if !uiTestMode { lanBrowser.start() }
+        lanBrowser.start()
         let headlessLaunch = CommandLine.arguments.contains("--headless")
         let loginLaunch = headlessLaunch || NSAppleEventManager.shared().currentAppleEvent?
             .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == AEKeyword(keyAELaunchedAsLogInItem)
@@ -105,7 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         let defaults = UserDefaults.standard
-        if !uiTestMode && !defaults.bool(forKey: "ConfiguredLoginItem") {
+        if !defaults.bool(forKey: "ConfiguredLoginItem") {
             let loginItem = SMAppService.mainApp
             do {
                 if loginItem.status != .enabled && loginItem.status != .requiresApproval {
@@ -121,7 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let transfer = host.transfer
         server = HostHTTPServer(
             webRoot: resources,
-            port: uiTestMode ? 0 : TSAccess.localPort,
+            port: TSAccess.localPort,
             handler: { [host] request in
                 await host.handle(request)
             },
@@ -143,8 +132,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return (entry.url, entry.name)
                 }
             },
-            localKeyURL: uiTestMode ? nil : LocalKeyStore.defaultURL,
-            lanAdvertiser: uiTestMode ? nil : lanAdvertiser
+            localKeyURL: LocalKeyStore.defaultURL,
+            lanAdvertiser: lanAdvertiser
         )
         host.onDirectConfigChanged = { [server] config, done in
             guard let server else { done(nil); return }
@@ -165,24 +154,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         if !loginLaunch { showMainWindow(refreshPeers: false) }
-        #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-        if uiTestMode {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                do { try await self.server.waitUntilListening() }
-                catch {
-                    fputs("[ui-test] server failed\n", stderr)
-                    exit(1)
-                }
-                RunLoop.main.perform(inModes: [.default]) {
-                    MainActor.assumeIsolated {
-                        UITestHarness.run(delegate: self, args: CommandLine.arguments)
-                    }
-                }
-            }
-            return
-        }
-        #endif
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -202,7 +173,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     catch { self.host.displayError = error.localizedDescription }
                     self.mainWindow?.model.refreshLocal()
                 }
-                self.updater.startAutomaticChecks()
                 self.startTailnetObservers()
                 await self.connectTailnet()
             } catch {
@@ -256,12 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         lanAdvertiser.terminate()
         lanBrowser.stop()
-        #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-        let uiTestMode = UITestHarness.isEnabled(CommandLine.arguments)
-        #else
-        let uiTestMode = false
-        #endif
-        if !uiTestMode, let server {
+        if let server {
             LocalKeyStore.remove(at: LocalKeyStore.defaultURL, matching: server.localKey)
         }
         tailnetRecovery.stop()
@@ -280,9 +245,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func syncTailnetStatus(logErrors: Bool = false) async {
-        #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-        if UITestHarness.isEnabled(CommandLine.arguments) { return }
-        #endif
         if logErrors { logTailnetErrors = true }
         await tailnetRecovery.performSync()
     }
@@ -379,36 +341,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if host.networkError != nil {
             menu.addItem(withTitle: AppLanguage.t("menu.connectTailscale"), action: #selector(connectAgain), keyEquivalent: "").target = self
         }
-        let updateTitle: String?
-        switch updater.state {
-        case .available(let release):
-            updateTitle = AppLanguage.t("menu.updateAvailable", ["version": release.version])
-        case .downloading(let version, let progress):
-            updateTitle = AppLanguage.t("update.downloading", ["version": version, "pct": "\(Int(progress * 100))"])
-        case .verifying:
-            updateTitle = AppLanguage.t("update.verifying")
-        case .installing:
-            updateTitle = AppLanguage.t("update.installing")
-        case .idle, .checking, .error:
-            updateTitle = nil
-        }
-        if let updateTitle {
-            menu.addItem(withTitle: updateTitle, action: #selector(checkForUpdates), keyEquivalent: "").target = self
-        }
         menu.addItem(.separator())
         menu.addItem(withTitle: AppLanguage.t("menu.quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-    }
-
-    @objc private func checkForUpdates() {
-        showMainWindow(refreshPeers: false)
-        switch updater.state {
-        case .available(let release):
-            updater.presentAvailableUpdate(release)
-        case .idle, .error:
-            updater.checkForUpdates(manual: true)
-        case .checking, .downloading, .verifying, .installing:
-            break
-        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -766,7 +700,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if mainWindow == nil {
             let model = HubViewModel(
                 host: host,
-                updater: updater,
                 lanBrowser: lanBrowser,
                 onSyncTailnet: { [weak self] done in
                     Task {

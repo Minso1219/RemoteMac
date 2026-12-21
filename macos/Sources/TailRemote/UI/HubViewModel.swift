@@ -13,6 +13,7 @@ struct HubState: Equatable {
     let displayError: String?
     let screenRecording: Bool
     let accessibility: Bool
+    let fullDiskAccess: Bool
     let launchAtLogin: Bool
     let lockScreenAccess: Bool
     let connections: Int
@@ -35,7 +36,6 @@ struct HubState: Equatable {
     let directTokenCopied: Bool
     let shareTab: HubViewModel.ShareTab
     let aiCopiedTarget: AICopyTarget?
-    let updaterState: AppUpdater.State
     let appVersion: String
 
     var directShareURL: String? {
@@ -59,7 +59,6 @@ struct HubState: Equatable {
 final class HubViewModel {
     private let host: HostController
     private let lanBrowser: LANBrowser?
-    let updater: AppUpdater
     private let onSyncTailnet: (@escaping @MainActor () -> Void) -> Void
     private let onOpenPeer: (DesktopPeer) -> Void
     private let onPeersUpdated: ([DesktopPeer]) -> Void
@@ -106,6 +105,9 @@ final class HubViewModel {
     }
     var accessibility = false {
         didSet { if accessibility != oldValue { notifyChange() } }
+    }
+    var fullDiskAccess = false {
+        didSet { if fullDiskAccess != oldValue { notifyChange() } }
     }
     var launchAtLogin = false {
         didSet { if launchAtLogin != oldValue { notifyChange() } }
@@ -174,13 +176,7 @@ final class HubViewModel {
     }
     var shareTab: ShareTab = (UserDefaults.standard.string(forKey: "ShareTab") == "direct" ? .direct : .tailscale) {
         didSet {
-            #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-            if !UITestHarness.isEnabled(CommandLine.arguments) {
-                UserDefaults.standard.set(shareTab == .direct ? "direct" : "tailscale", forKey: "ShareTab")
-            }
-            #else
             UserDefaults.standard.set(shareTab == .direct ? "direct" : "tailscale", forKey: "ShareTab")
-            #endif
             if shareTab != oldValue { notifyChange() }
         }
     }
@@ -215,7 +211,6 @@ final class HubViewModel {
 
     init(
         host: HostController,
-        updater: AppUpdater? = nil,
         lanBrowser: LANBrowser? = nil,
         onSyncTailnet: @escaping (@escaping @MainActor () -> Void) -> Void,
         onOpenPeer: @escaping (DesktopPeer) -> Void,
@@ -224,7 +219,6 @@ final class HubViewModel {
     ) {
         self.host = host
         self.lanBrowser = lanBrowser
-        self.updater = updater ?? .shared
         self.onSyncTailnet = onSyncTailnet
         self.onOpenPeer = onOpenPeer
         self.onPeersUpdated = onPeersUpdated
@@ -255,6 +249,7 @@ final class HubViewModel {
             displayError: displayError,
             screenRecording: screenRecording,
             accessibility: accessibility,
+            fullDiskAccess: fullDiskAccess,
             launchAtLogin: launchAtLogin,
             lockScreenAccess: lockScreenAccess,
             connections: connections,
@@ -277,8 +272,7 @@ final class HubViewModel {
             directTokenCopied: directTokenCopied,
             shareTab: shareTab,
             aiCopiedTarget: aiCopiedTarget,
-            updaterState: updater.state,
-            appVersion: updater.currentVersion
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
         )
     }
 
@@ -309,13 +303,10 @@ final class HubViewModel {
             let perms = PlatformPermissions.status()
             screenRecording = perms["screen"] ?? false
             accessibility = perms["control"] ?? false
+            fullDiskAccess = perms["fullDisk"] ?? false
             launchAtLogin = serviceHooks.launchAtLoginStatus() == .enabled
             lockScreenAccess = serviceHooks.lockScreenStatus() == .enabled
-            let prevConnections = connections
             connections = host.media.sessionCount
-            if prevConnections == 0 && connections > 0 {
-                updater.checkIfStale()
-            }
             if !directInFlight {
                 directEnabled = host.directConfig.enabled
             }
@@ -359,7 +350,6 @@ final class HubViewModel {
             completion?()
             return
         }
-        updater.checkIfStale()
         guard !refreshInFlight else {
             completion?()
             return

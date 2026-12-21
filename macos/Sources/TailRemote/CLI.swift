@@ -7,7 +7,7 @@ enum TailRemoteCLI {
     static func shouldHandle(_ args: [String]) -> Bool {
         guard args.count >= 2 else { return false }
         switch args[1] {
-        case "start", "stop", "url", "status", "update", "display", "direct", "wake", "help", "--help", "-h":
+        case "start", "stop", "url", "status", "display", "direct", "wake", "help", "--help", "-h":
             return true
         default:
             return false
@@ -41,8 +41,6 @@ enum TailRemoteCLI {
             code = runURL()
         case "status":
             code = runStatus()
-        case "update":
-            code = runUpdate()
         case "display":
             code = runDisplay(args: rest)
         case "direct":
@@ -67,7 +65,6 @@ enum TailRemoteCLI {
           tailremote stop                    Stop the running TailRemote host
           tailremote status                  Show host status, URL, displays, and online peers
           tailremote url                     Print this device's HTTPS remote desktop URL
-          tailremote update                  Check for updates and install if available
           tailremote display add --width W --height H [--hidpi]
                                              Create a virtual display
           tailremote display remove          Remove the virtual display
@@ -148,48 +145,6 @@ enum TailRemoteCLI {
             return 1
         }
         return emitStatus(status, includePeers: true)
-    }
-
-    @inline(never)
-    private static func runUpdate() -> Int32 {
-        switch localRequest(method: "POST", path: "/api/update/check", body: nil, timeout: 15) {
-        case .notRunning:
-            return fail(notRunningMsg)
-        case .transportError(let message):
-            return fail(message)
-        case .response(let code, let data):
-            guard code == 200, let obj = parseJSON(data) else {
-                return fail(extractError(data) ?? "Could not check for updates.")
-            }
-            if (obj["ok"] as? Bool) == false {
-                return fail(str(obj, "error") ?? "Could not check for updates.")
-            }
-            let update = dictVal(obj, "update")
-            let current = rawStr(update, "current") ?? ""
-            let available = rawStr(update, "available") ?? ""
-            let state = rawStr(update, "state") ?? "idle"
-            if available.isEmpty || available == current || state == "idle" {
-                if current.isEmpty {
-                    puts("Up to date.")
-                } else {
-                    out("Up to date (" + current + ").")
-                }
-                return 0
-            }
-
-            switch localRequest(method: "POST", path: "/api/update/install", body: nil, timeout: 15) {
-            case .notRunning:
-                return fail(notRunningMsg)
-            case .transportError(let message):
-                return fail(message)
-            case .response(let installCode, let installData):
-                guard installCode == 200 else {
-                    return fail(extractError(installData) ?? "Could not start update.")
-                }
-                out("Updating " + current + " -> " + available + "...")
-                return 0
-            }
-        }
     }
 
     @inline(never)
@@ -428,9 +383,6 @@ enum TailRemoteCLI {
         let directEnabled = boolVal(direct, "enabled")
         let directURLs = strsVal(direct, "urls")
         let directPort = optInt(direct, "port") ?? Int(DirectNetworkConfig.defaultPort)
-        let update = dictVal(status, "update")
-        let version = rawStr(update, "current") ?? rawStr(update, "currentVersion")
-        let availableVersion = rawStr(update, "available")
 
         var actions: [String] = []
         if !screenRecording {
@@ -470,12 +422,8 @@ enum TailRemoteCLI {
         }
 
         outKV("Device:   ", rawStr(status, "name") ?? "Mac")
-        if let version, !version.isEmpty {
-            if let availableVersion, !availableVersion.isEmpty, availableVersion != version {
-                outKV("Version:  ", version + " (" + availableVersion + " available; run `tailremote update`)")
-            } else {
-                outKV("Version:  ", version)
-            }
+        if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !version.isEmpty {
+            outKV("Version:  ", version)
         }
         let osVer = ProcessInfo.processInfo.operatingSystemVersion
         let osStr = String(osVer.majorVersion) + "." + String(osVer.minorVersion) + "." + String(osVer.patchVersion)
