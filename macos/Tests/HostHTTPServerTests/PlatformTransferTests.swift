@@ -191,6 +191,34 @@ final class PlatformTransferTests: XCTestCase {
         XCTAssertEqual(transfer.clipboardText(), "plain-after-secret")
     }
 
+    func testPollAndClipboardTextSkipSyncedPasteboard() throws {
+        let pb = NSPasteboard(name: .init("com.minso.remotemac.transfer-tests.\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+        let transfer = PlatformTransfer()
+        transfer.pasteboard = pb
+        var events: [String] = []
+        transfer.onClipboardEvent = { events.append($0) }
+
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("remote file".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let item = NSPasteboardItem()
+        item.setString(file.absoluteString, forType: .fileURL)
+        item.setString("remote text", forType: .string)
+        item.setData(Data(), forType: NativeClipboardBridge.syncedMarkerPasteboardType)
+        XCTAssertTrue(pb.writeObjects([item]))
+
+        transfer.pollPasteboard()
+        XCTAssertTrue(events.isEmpty)
+        XCTAssertEqual(transfer.clipboardText(), "")
+
+        pb.clearContents()
+        XCTAssertTrue(pb.writeObjects([file as NSURL]))
+        transfer.pollPasteboard()
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(try decodeEvent(XCTUnwrap(events.first))["type"] as? String, "clipboard-file")
+    }
+
     func testSanitizeFilenameStripsBidiControlsAndPreservesUnicode() throws {
         XCTAssertEqual(PlatformTransfer.sanitizeFilename("invoice_\u{202E}gpj.exe"), "invoice_gpj.exe")
 

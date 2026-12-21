@@ -20,6 +20,7 @@ final class PlatformTransfer {
     private nonisolated static let clipboardFileTTL: TimeInterval = 24 * 60 * 60
     private nonisolated static let concealedPasteboardType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
     private nonisolated static let transientPasteboardType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    nonisolated static let syncedMarkerPasteboardType = NSPasteboard.PasteboardType("com.minso.remotemac.SyncedClipboard")
     private var timer: Timer?
     var pasteboard: NSPasteboard = .general {
         didSet { lastChangeCount = pasteboard.changeCount }
@@ -62,7 +63,9 @@ final class PlatformTransfer {
 
     private func isConcealedPasteboard(_ pb: NSPasteboard) -> Bool {
         let types = pb.types ?? []
-        return types.contains(Self.concealedPasteboardType) || types.contains(Self.transientPasteboardType)
+        return types.contains(Self.concealedPasteboardType)
+            || types.contains(Self.transientPasteboardType)
+            || types.contains(Self.syncedMarkerPasteboardType)
     }
 
     func clipboardText() -> String {

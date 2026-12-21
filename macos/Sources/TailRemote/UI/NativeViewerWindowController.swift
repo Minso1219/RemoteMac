@@ -246,6 +246,9 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     private let reconnectButton = TailRemotePillButton()
     private let collapseButton = TailRemotePillButton()
 
+    private let toastContainer = NSView()
+    private let toastActionButton = NSButton(title: "", target: nil, action: nil)
+    private var toastAction: (() -> Void)?
     private let toastLabel = NSTextField(labelWithString: "")
     private let authOverlay = NSVisualEffectView()
     private let authTitleLabel = NSTextField(labelWithString: "需要连接口令")
@@ -317,11 +320,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
             reason: "Active RemoteMac native VideoToolbox+Metal viewer session"
         )
 
-        clipboardBridge = NativeClipboardBridge(
-            api: api,
-            onToast: { [weak self] message in self?.showToast(message) },
-            onSendPasteKey: { [weak self] in self?.sendSyntheticPasteKey() }
-        )
+        clipboardBridge = makeClipboardBridge(for: url)
 
         configureWindow(window)
         configureBottomLeftHUD()
@@ -502,17 +501,30 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     private func configureToastAndAuth() {
         toastLabel.font = .systemFont(ofSize: 12, weight: .medium)
         toastLabel.textColor = .white
-        toastLabel.backgroundColor = NSColor.black.withAlphaComponent(0.75)
-        toastLabel.drawsBackground = true
-        toastLabel.isBezeled = false
-        toastLabel.isEditable = false
         toastLabel.alignment = .center
-        toastLabel.wantsLayer = true
-        toastLabel.layer?.cornerRadius = 8
-        toastLabel.layer?.masksToBounds = true
-        toastLabel.translatesAutoresizingMaskIntoConstraints = false
-        toastLabel.isHidden = true
-        containerView.addSubview(toastLabel)
+        toastLabel.lineBreakMode = .byTruncatingTail
+        toastActionButton.bezelStyle = .rounded
+        toastActionButton.controlSize = .small
+        toastActionButton.target = self
+        toastActionButton.action = #selector(performToastAction)
+        toastActionButton.isHidden = true
+        toastActionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let toastStack = NSStackView(views: [toastLabel, toastActionButton])
+        toastStack.orientation = .horizontal
+        toastStack.alignment = .centerY
+        toastStack.spacing = 10
+        toastStack.detachesHiddenViews = true
+        toastStack.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
+        toastStack.translatesAutoresizingMaskIntoConstraints = false
+
+        toastContainer.wantsLayer = true
+        toastContainer.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.75).cgColor
+        toastContainer.layer?.cornerRadius = 8
+        toastContainer.translatesAutoresizingMaskIntoConstraints = false
+        toastContainer.isHidden = true
+        toastContainer.addSubview(toastStack)
+        containerView.addSubview(toastContainer)
 
         authOverlay.material = .hudWindow
         authOverlay.blendingMode = .withinWindow
@@ -549,9 +561,14 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         containerView.addSubview(authOverlay)
 
         NSLayoutConstraint.activate([
-            toastLabel.bottomAnchor.constraint(equalTo: containerView.bottomAnchor, constant: -24),
-            toastLabel.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
-            toastLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
+            toastContainer.bottomAnchor.constraint(equalTo: containerView.bottomAnchor, constant: -24),
+            toastContainer.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
+            toastContainer.leadingAnchor.constraint(greaterThanOrEqualTo: containerView.leadingAnchor, constant: 12),
+            toastContainer.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
+            toastStack.topAnchor.constraint(equalTo: toastContainer.topAnchor),
+            toastStack.bottomAnchor.constraint(equalTo: toastContainer.bottomAnchor),
+            toastStack.leadingAnchor.constraint(equalTo: toastContainer.leadingAnchor),
+            toastStack.trailingAnchor.constraint(equalTo: toastContainer.trailingAnchor),
 
             authOverlay.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
             authOverlay.centerYAnchor.constraint(equalTo: containerView.centerYAnchor),
@@ -754,6 +771,19 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    private func makeClipboardBridge(for url: URL) -> NativeClipboardBridge {
+        NativeClipboardBridge(
+            api: api,
+            isViewerActive: { [weak self] in self?.viewerHasFocus == true },
+            isLoopbackHost: NativeClipboardBridge.isLoopbackHostURL(url),
+            onToast: { [weak self] message in self?.showToast(message) },
+            onActionToast: { [weak self] message, title, action in
+                self?.showActionToast(message, actionTitle: title, onAction: action)
+            },
+            onSendPasteKey: { [weak self] in self?.sendSyntheticPasteKey() }
+        )
+    }
+
     // MARK: - Public API
 
     func update(peerName: String, url: URL) {
@@ -762,11 +792,9 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         if currentURL != url {
             currentURL = url
             api = ViewerAPIClient(baseURL: url)
-            clipboardBridge = NativeClipboardBridge(
-                api: api,
-                onToast: { [weak self] message in self?.showToast(message) },
-                onSendPasteKey: { [weak self] in self?.sendSyntheticPasteKey() }
-            )
+            clipboardBridge.cancel()
+            hideToast()
+            clipboardBridge = makeClipboardBridge(for: url)
             startConnectionFlow()
         }
     }
@@ -876,15 +904,42 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func showToast(_ message: String) {
+        toastAction = nil
+        toastActionButton.isHidden = true
+        presentToast(message, duration: .seconds(4))
+    }
+
+    private func showActionToast(_ message: String, actionTitle: String, onAction: @escaping () -> Void) {
+        toastAction = onAction
+        toastActionButton.title = actionTitle
+        toastActionButton.isHidden = false
+        presentToast(message, duration: .seconds(10))
+    }
+
+    private func presentToast(_ message: String, duration: Duration) {
         toastHideTask?.cancel()
-        toastLabel.stringValue = "  \(message)  "
-        toastLabel.isHidden = false
+        toastLabel.stringValue = message
+        toastContainer.isHidden = false
         toastHideTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(4))
+            try? await Task.sleep(for: duration)
             if !Task.isCancelled {
-                self?.toastLabel.isHidden = true
+                self?.hideToast()
             }
         }
+    }
+
+    private func hideToast() {
+        toastHideTask?.cancel()
+        toastHideTask = nil
+        toastAction = nil
+        toastActionButton.isHidden = true
+        toastContainer.isHidden = true
+    }
+
+    @objc private func performToastAction() {
+        let action = toastAction
+        hideToast()
+        action?()
     }
 
     // MARK: - Floating Menu Actions
@@ -1271,7 +1326,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         closing = true
         connectTask?.cancel()
-        toastHideTask?.cancel()
+        hideToast()
         clipboardBridge.cancel()
         interceptor.stop()
         canvasView.detachVideoTrack()
