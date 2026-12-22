@@ -127,6 +127,7 @@ export function initSession({
   getHost,
   getDisplay,
   getPrefs,
+  streamMode,
   refreshSound,
   scheduleHide,
   onFirstFrame,
@@ -595,35 +596,36 @@ export function initSession({
         pixelWidth: Math.max(2, Math.floor(Math.round(display.pixelWidth) / 2) * 2),
         pixelHeight: Math.max(2, Math.floor(Math.round(display.pixelHeight) / 2) * 2),
       };
+      const { fps, maxBitrateMbps } = streamMode(prefs);
       const effectiveCodec = hevcAutoFallback && prefs.codec === 'auto' ? 'H264' : prefs.codec;
       const wantHdr = Boolean(prefs.hdr && display.hdr && (host.codecs || []).includes('H265') && effectiveCodec !== 'H264');
       const preferHdr = wantHdr && hasMain10HEVC(localCodecs);
       const autoHEVC = !preferHdr && effectiveCodec === 'auto' &&
-        await supportsEfficientHEVC(host.codecs, localCodecs, streamGeometry, prefs.fps);
+        await supportsEfficientHEVC(host.codecs, localCodecs, streamGeometry, fps);
       const preferred = codecName(preferHdr ? 'H265' : (effectiveCodec === 'auto' ? (autoHEVC ? 'H265' : 'H264') : effectiveCodec));
       if (localCodecs.length && transceiver.setCodecPreferences) {
         transceiver.setCodecPreferences(sortVideoCodecs(localCodecs, preferred, autoHEVC, preferHdr));
       }
       if (prefs.audio) pc.addTransceiver('audio', { direction: 'recvonly' });
-      const offerMeta = await setViewerOffer(pc, streamGeometry, prefs.fps, effectiveCodec, preferHdr);
+      const offerMeta = await setViewerOffer(pc, streamGeometry, fps, effectiveCodec, preferHdr);
       // The browser connects to the private UDP candidate in the host answer.
       if (generation !== version) return;
       const request = {
         sdp: pc.localDescription.sdp,
         displayID: display.id,
-        fps: prefs.fps,
+        fps,
+        maxBitrateMbps,
         audio: prefs.audio,
         showCursor: false,
         clientId: getClientId(),
       };
-      if (prefs.dataSaver) request.maxBitrateMbps = 3;
       if (prefs.codec !== 'auto') request.codec = prefs.codec;
       if (preferHdr) {
         request.hdr = true;
         if (prefs.codec === 'auto') request.preferredCodec = 'H265';
       } else if (autoHEVC) request.preferredCodec = 'H265';
       else if (hevcAutoFallback && prefs.codec === 'auto') request.preferredCodec = 'H264';
-      if (offerMeta?.hevcLevel) request.hevcLevel = offerMeta.hevcLevel;
+      if (offerMeta?.hevcLevel != null) request.hevcLevel = offerMeta.hevcLevel;
       if (switchDirection) request.switchDirection = true;
       const maxSize = resolveOfferMaxSize(touchViewer, streamGeometry, Boolean(prefs.dataSaver));
       if (maxSize) {

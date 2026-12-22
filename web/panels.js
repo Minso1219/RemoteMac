@@ -3,6 +3,7 @@ import { copyTextToClipboard } from './clipboard-data.js';
 import { displayModeControls, getDisplayModeVersion, viewerMatchTarget, windowsDisplayModes } from './display-mode.js';
 import { t } from './i18n.js';
 import { canSwapCtrlCmd } from './input.js';
+import { BITRATE_TIERS, FPS_OPTIONS } from './stream-settings.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -46,27 +47,33 @@ function segmentedField(parent, label, choices, selected, onChange) {
   const group = el('div', null, 'segmented');
   group.setAttribute('role', 'group');
   group.setAttribute('aria-label', label);
-  const buttons = [];
-  for (const [value, title] of choices) {
+  const buttons = choices.map(([value, title]) => {
     const button = el('button', title);
     button.type = 'button';
-    button.setAttribute('aria-pressed', String(value === selected));
     button.onclick = () => {
-      for (const item of buttons) item.setAttribute('aria-pressed', String(item === button));
+      select(value);
       onChange(value);
     };
-    buttons.push(button);
     group.append(button);
+    return [value, button];
+  });
+  function select(mode) {
+    for (const [value, button] of buttons) button.setAttribute('aria-pressed', String(value === mode));
   }
+  select(selected);
   row.append(el('span', label), group);
   parent.append(row);
-  return row;
+  return select;
 }
 
 function selectField(parent, label, choices, selected, onChange) {
   const row = el('label', null, 'field');
   const select = el('select');
-  for (const [value, title] of choices) select.add(new Option(title, value));
+  for (const [value, title, disabled = false] of choices) {
+    const option = new Option(title, value);
+    option.disabled = disabled;
+    select.add(option);
+  }
   select.value = selected;
   select.onchange = () => onChange(select.value);
   row.append(el('span', label), select);
@@ -90,6 +97,7 @@ export function installPanels({
   getCurrent,
   save,
   streamMode,
+  getAvailableFps,
   codecName,
   selectDisplay,
   beginSelection,
@@ -98,7 +106,6 @@ export function installPanels({
   connect,
   load,
   refreshBadges,
-  refreshHud,
   subscribeRtcStats,
   getLatestRtcStats,
   scheduleHide,
@@ -113,7 +120,7 @@ export function installPanels({
   let stopStats = null;
   let streamUpdates = Promise.resolve();
   let disposeModes = () => {};
-  let syncDataSaverUi = null;
+  let syncStreamControls = null;
   let syncOpenDisplayPanel = null;
   let creatingVirtualDisplay = false;
 
@@ -193,7 +200,7 @@ export function installPanels({
     stopStats = null;
     input.releaseAll();
     disposeModes();
-    syncDataSaverUi = null;
+    syncStreamControls = null;
     syncOpenDisplayPanel = null;
     content.replaceChildren();
     if (kind) panel.dataset.kind = kind;
@@ -210,7 +217,7 @@ export function installPanels({
     if (panel.open) return;
     delete panel.dataset.kind;
     disposeModes();
-    syncDataSaverUi = null;
+    syncStreamControls = null;
     syncOpenDisplayPanel = null;
     stopStats?.();
     stopStats = null;
@@ -335,7 +342,10 @@ export function installPanels({
                 }, 1000)
               : null;
           try {
-            const created = await api('/api/displays', 'POST', viewerMatchTarget(hostData.platform, { virtual: true }));
+            const created = await api('/api/displays', 'POST', {
+              ...viewerMatchTarget(hostData.platform, { virtual: true }),
+              mirror: true,
+            });
             if (!isSelectionCurrent(creationGeneration)) return;
             await selectDisplay(created, true, creationGeneration);
           } catch (error) {
@@ -403,40 +413,36 @@ export function installPanels({
       }
       if (!modeHost?.querySelector('fieldset:disabled')) renderModeControls(getHost());
     };
-    if (!touchViewer || showModes) {
-      content.append(el('div', null, 'panelDivider'));
+    content.append(el('div', null, 'panelDivider'));
 
-      const controlsBox = el('div', null, 'controlsSection');
-      content.append(controlsBox);
-      if (!touchViewer) {
-        segmentedField(
-          controlsBox,
-          t('panel.scale'),
-          [
-            ['fit', t('panel.fit')],
-            ['actual', t('panel.actual')],
-          ],
-          zoom.viewMode,
-          (mode) => {
-            const prefs = getPrefs();
-            if (!prefs) return;
-            prefs.view = mode;
-            save();
-            zoom.setViewMode(mode);
-          },
-        );
-      }
-      if (showModes) {
-        modeHost = el('div', null, 'modeHost');
-        controlsBox.append(modeHost);
-        renderModeControls(hostSnapshot);
-      }
+    const controlsBox = el('div', null, 'controlsSection');
+    content.append(controlsBox);
+    if (!touchViewer) {
+      segmentedField(
+        controlsBox,
+        t('panel.scale'),
+        [['fit', t('panel.fit')], ['actual', t('panel.actual')]],
+        zoom.viewMode === 'actual' ? 'actual' : 'fit',
+        (mode) => {
+          const prefs = getPrefs();
+          if (!prefs) return;
+          prefs.view = mode;
+          save();
+          zoom.setViewMode(mode);
+        },
+      );
+    }
+    if (showModes) {
+      modeHost = el('div', null, 'modeHost');
+      controlsBox.append(modeHost);
+      renderModeControls(hostSnapshot);
     }
     const generation = getSelectionGeneration();
     const listSignature = (h) =>
       JSON.stringify([
         h.virtualDisplays !== false,
-        (h.displays || []).map((d) => [d.id, d.name, d.width, d.height, d.pixelWidth, d.pixelHeight, Boolean(d.isVirtual), Boolean(d.canRestore)]),
+        (h.displays || []).map((d) => [d.id, d.name, d.width, d.height, d.pixelWidth, d.pixelHeight,
+          Boolean(d.isVirtual), Boolean(d.canRestore), Boolean(d.mirrored)]),
       ]);
     const initialSignature = listSignature(hostSnapshot);
 
@@ -461,6 +467,7 @@ export function installPanels({
         latestDisplay.pixelWidth !== prevDisplay.pixelWidth ||
         latestDisplay.pixelHeight !== prevDisplay.pixelHeight ||
         Boolean(latestDisplay.canRestore) !== Boolean(prevDisplay.canRestore) ||
+        Boolean(latestDisplay.mirrored) !== Boolean(prevDisplay.mirrored) ||
         Boolean(latestDisplay.isVirtual) !== Boolean(prevDisplay.isVirtual));
     if (displayChanged) {
       setDisplay(latestDisplay);
@@ -486,78 +493,70 @@ export function installPanels({
     connect();
   }
 
-  function updateLiveStream(payload) {
+  function updateLiveStream({ recover = false } = {}) {
+    const prefs = getPrefs();
     const session = getCurrent();
+    const payload = { ...streamMode(prefs), updateBitrate: true };
+    save();
+    refreshBadges();
+    syncStreamControls?.(prefs);
     streamUpdates = streamUpdates.then(async () => {
-      if (getCurrent() !== session) return;
-      await applyLiveStream(payload);
-    });
-  }
-
-  async function applyLiveStream(payload) {
-    const current = getCurrent();
-    if (current?.id) {
-      try {
-        await api('/api/sessions/' + encodeURIComponent(current.id) + '/stream', 'POST', payload);
-        return;
-      } catch {
+      if (getPrefs() !== prefs || getCurrent() !== session) return;
+      if (session?.id) {
+        try {
+          await api('/api/sessions/' + encodeURIComponent(session.id) + '/stream', 'POST', payload);
+          return;
+        } catch (error) {
+          if (getPrefs() !== prefs || getCurrent() !== session) return;
+          if (!recover) {
+            showToast?.(error.message);
+            return;
+          }
+        }
       }
-    }
-    if (current !== getCurrent()) return;
-    connect();
+      connect();
+    });
   }
 
   function setDataSaver(enabled) {
-    const currentPrefs = getPrefs();
-    if (!currentPrefs) return;
-    currentPrefs.dataSaver = Boolean(enabled);
-    const mode = streamMode(currentPrefs);
-    currentPrefs.fps = mode.fps;
-    save();
-    refreshBadges();
-    syncDataSaverUi?.(currentPrefs.dataSaver);
-    updateLiveStream({
-      fps: mode.fps,
-      updateBitrate: true,
-      maxBitrateMbps: mode.maxBitrateMbps,
-    });
+    const prefs = getPrefs();
+    if (!prefs) return;
+    prefs.dataSaver = Boolean(enabled);
+    prefs.bitrateTier = enabled ? '6' : 'auto';
+    prefs.fps = enabled ? 30 : null;
+    updateLiveStream({ recover: true });
+  }
+
+  function changeStreamPreference(key, value) {
+    const prefs = getPrefs();
+    prefs[key] = value;
+    if (prefs.bitrateTier !== '6' || prefs.fps !== 30) prefs.dataSaver = false;
+    updateLiveStream();
   }
 
   $('qualityButton').onclick = () => {
     if (!openPanel(t('toolbar.stream'), $('qualityButton'))) return;
     const prefs = getPrefs();
-    const modeRow = segmentedField(
+    const bitrateSelect = selectField(
       content,
-      t('panel.streamMode'),
-      [
-        ['auto', t('panel.auto')],
-        ['saver', t('panel.dataSaver')],
-      ],
-      prefs.dataSaver ? 'saver' : 'auto',
-      (value) => setDataSaver(value === 'saver'),
-    );
-    const modeButtons = [...modeRow.querySelectorAll('.segmented button')];
-    syncDataSaverUi = (isSaver) => {
-      if (modeButtons[0]) modeButtons[0].setAttribute('aria-pressed', String(!isSaver));
-      if (modeButtons[1]) modeButtons[1].setAttribute('aria-pressed', String(Boolean(isSaver)));
+      t('panel.bitrate'),
+      [...BITRATE_TIERS.keys()].map((tier) => [tier, t('panel.bitrate.' + tier)]),
+      prefs.bitrateTier,
+      (value) => changeStreamPreference('bitrateTier', value),
+    ).querySelector('select');
+    const available = getAvailableFps();
+    const fpsSelect = selectField(
+      content,
+      t('panel.frameRate'),
+      FPS_OPTIONS.map((fps) => [fps, String(fps), !available.includes(fps)]),
+      streamMode(prefs).fps,
+      (value) => changeStreamPreference('fps', Number(value)),
+    ).querySelector('select');
+    syncStreamControls = (currentPrefs) => {
+      bitrateSelect.value = currentPrefs.bitrateTier;
+      fpsSelect.value = String(streamMode(currentPrefs).fps);
     };
-    content.append(el('p', t('panel.streamModeDesc'), 'sub'));
-    segmentedField(
-      content,
-      t('panel.statsHud'),
-      [
-        ['off', t('panel.off')],
-        ['on', t('panel.on')],
-      ],
-      prefs.hud ? 'on' : 'off',
-      (v) => {
-        const currentPrefs = getPrefs();
-        if (!currentPrefs) return;
-        currentPrefs.hud = v === 'on';
-        save();
-        refreshHud();
-      },
-    );
+
     if (getHost()?.platform === 'windows') {
       const cadBtn = el('button', t('panel.sendCad'), 'panelActionBtn');
       cadBtn.type = 'button';
@@ -574,11 +573,15 @@ export function installPanels({
     const supported = (getHost().codecs || []).filter(
       (c) => !browserCodecs || browserCodecs.some((b) => codecName(b.mimeType) === codecName(c)),
     );
+    const codecChoices = [['auto', t('panel.automatic')]];
+    for (const [codec, label] of [['H265', 'H.265 (HEVC)'], ['H264', 'H.264']]) {
+      if (supported.some((c) => codecName(c) === codec)) codecChoices.push([codec, label]);
+    }
     const codecRow = selectField(
-      details,
+      content,
       t('panel.codec'),
-      [['auto', t('panel.automatic')], ...supported.map((c) => [c, c])],
-      prefs.codec,
+      codecChoices,
+      codecChoices.some(([codec]) => codec === prefs.codec) ? prefs.codec : 'auto',
       (v) => preference('codec', v),
     );
     const codecSelect = codecRow.querySelector('select');
@@ -663,7 +666,7 @@ export function installPanels({
       }
       if (wolList.childElementCount > 0) {
         wolSection.append(wolList);
-        content.append(wolSection);
+        details.append(wolSection);
       }
     }
     let previousSession, previousSender, previousReceiver, samplingSender;
@@ -725,7 +728,7 @@ export function installPanels({
       if (!inbound) return;
       const codec = report.get(inbound.codecId)?.mimeType?.split('/')[1];
       if (codec && getPrefs()?.codec === 'auto')
-        codecSelect.options[0].text = t('panel.automaticCodec', { codec });
+        codecSelect.options[0].text = t('panel.automaticCodec', { codec: codecName(codec) });
       if (!details.open) return;
       const pair = report.get(report.get(inbound.transportId)?.selectedCandidatePairId);
       const dt = previousReceiver ? (inbound.timestamp - previousReceiver.timestamp) / 1000 : 0;
@@ -756,15 +759,15 @@ export function installPanels({
       lastNetworkPath = lastRttText = lastMbpsText = '';
     };
     const onStatsTick = (session, report, error) => {
-      if (!session?.id || !isVisible(session)) return;
+      if (!session?.id || session !== getCurrent() || !panel.open || !details.isConnected) return;
       resetSessionStats(session);
+      if (report) applyReceiverReport(session, report);
+      if (!isVisible(session)) return;
       if (error) receiver.textContent = error?.message || String(error);
-      else if (report) applyReceiverReport(session, report);
       void readSender(session);
     };
+    stopStats = subscribeRtcStats?.(onStatsTick);
     details.ontoggle = () => {
-      stopStats?.();
-      stopStats = null;
       if (!details.open) return;
       const session = getCurrent();
       if (session?.id && isVisible(session)) {
@@ -772,9 +775,6 @@ export function installPanels({
         const cached = getLatestRtcStats?.(session);
         if (cached) applyReceiverReport(session, cached);
         void readSender(session);
-      }
-      if (subscribeRtcStats) {
-        stopStats = subscribeRtcStats(onStatsTick);
       }
     };
     const current = getCurrent();
@@ -787,5 +787,10 @@ export function installPanels({
     }
   };
 
-  return { closePanel, openDisplayPanel, refreshUpdate, setDataSaver };
+  return {
+    closePanel,
+    openDisplayPanel,
+    refreshUpdate,
+    setDataSaver,
+  };
 }

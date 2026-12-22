@@ -13,6 +13,23 @@ const hevcLevels = [
   [156, 8912896, 1069547520], [180, 35651584, 1069547520], [183, 35651584, 2139095040],
   [186, 35651584, 4278190080],
 ];
+const maxHEVCLevel = 180;
+
+function hasValidVideoGeometry(display, fps) {
+  return [display?.pixelWidth, display?.pixelHeight, fps].every((value) => Number.isFinite(value) && value > 0);
+}
+
+function hevcLevelIndex({ pixelWidth: width, pixelHeight: height }, fps) {
+  const pixels = width * height;
+  return hevcLevels.findIndex(([, frame, second]) =>
+    pixels <= frame && pixels * fps <= second && Math.max(width, height) <= Math.sqrt(frame * 8));
+}
+
+export function requiredHEVCLevel(display, fps) {
+  if (!hasValidVideoGeometry(display, fps)) return maxHEVCLevel;
+  const level = hevcLevels[hevcLevelIndex(display, fps)]?.[0];
+  return Math.min(maxHEVCLevel, level ?? maxHEVCLevel);
+}
 
 function fittedSize(width, height, fps, blockSize, frame, second, maxSide = Infinity) {
   const srcW = Math.max(2, Math.floor(width / 2) * 2);
@@ -34,7 +51,7 @@ function fittedSize(width, height, fps, blockSize, frame, second, maxSide = Infi
   ];
 }
 
-const MC_CACHE_KEY = 'tr.mc.v1';
+const MC_CACHE_KEY = 'tr.mc.v2';
 
 function readMediaCapCache() {
   try {
@@ -94,11 +111,9 @@ export function sortVideoCodecs(localCodecs, preferred, autoHEVC, preferHdr = fa
 }
 
 export async function probeHEVCLevel(display, fps, requirePowerEfficient = true, profileId = 1) {
-  if (!navigator.mediaCapabilities?.decodingInfo) return null;
+  if (!globalThis.navigator?.mediaCapabilities?.decodingInfo || !hasValidVideoGeometry(display, fps)) return null;
   const { pixelWidth: width, pixelHeight: height } = display;
-  const pixels = width * height;
-  const targetIdx = hevcLevels.findIndex(([, frame, second]) =>
-    pixels <= frame && pixels * fps <= second && Math.max(width, height) <= Math.sqrt(frame * 8));
+  const targetIdx = hevcLevelIndex(display, fps);
   const maxIdx = targetIdx === -1 ? hevcLevels.length - 1 : targetIdx;
 
   const base = profileId === 2 ? 'hevc10' : 'hevc';
@@ -124,16 +139,17 @@ export async function probeHEVCLevel(display, fps, requirePowerEfficient = true,
 }
 
 export async function supportsEfficientHEVC(hostCodecs, receiverCodecs, display, fps) {
-  if (!hostCodecs.includes('H265') || !navigator.mediaCapabilities?.decodingInfo) return false;
+  if (!hostCodecs.includes('H265')) return false;
   if (!hasCompatibleHEVC(receiverCodecs)) return false;
 
   const level = await probeHEVCLevel(display, fps, true);
-  if (!level) return false;
+  // Some browsers advertise HEVC in SDP but fail WebRTC MediaCapabilities probes.
+  if (level === null) return true;
   const entry = hevcLevels.find(([lvl]) => lvl === level);
   if (!entry) return false;
   const [, frame, second] = entry;
   const [w, h] = fittedSize(display.pixelWidth, display.pixelHeight, fps, 1, frame, second, Math.sqrt(frame * 8));
-  // Avoid auto-selecting HEVC when the verified level would crush a >= 720p display below 720p.
+  // A successful probe should cover at least 720p or the full display if smaller.
   const minAcceptablePixels = Math.min(display.pixelWidth * display.pixelHeight, 1280 * 720);
   return w * h >= minAcceptablePixels;
 }
@@ -147,8 +163,8 @@ function applyH264LevelUpgrades(sdp, replacements) {
   ).join('\r\n');
 }
 
-function applyHEVCLevelUpgrade(sdp, h265PTs, verifiedLevel, profileId = '1') {
-  if (!verifiedLevel || !h265PTs.size) return sdp;
+function applyHEVCLevelUpgrade(sdp, h265PTs, level, profileId = '1') {
+  if (!level || !h265PTs.size) return sdp;
   return sdp.split('\r\n').map((line) => {
     const match = /^a=fmtp:(\d+)\s+(.*)$/.exec(line);
     if (!match || !h265PTs.has(match[1])) return line;
@@ -159,11 +175,11 @@ function applyHEVCLevelUpgrade(sdp, h265PTs, verifiedLevel, profileId = '1') {
       return line;
     }
     const currentLevel = Number(fmtp.get('level-id') ?? 93);
-    if (verifiedLevel <= currentLevel) return line;
+    if (level <= currentLevel) return line;
     if (/\blevel-id=\d+\b/i.test(line)) {
-      return line.replace(/\blevel-id=\d+\b/i, 'level-id=' + verifiedLevel);
+      return line.replace(/\blevel-id=\d+\b/i, 'level-id=' + level);
     }
-    return `${line};level-id=${verifiedLevel}`;
+    return `${line};level-id=${level}`;
   }).join('\r\n');
 }
 
@@ -243,15 +259,15 @@ export async function setViewerOffer(pc, display, fps, codec, preferHdr = false)
   const normalizedCodec = String(codec || 'auto').toUpperCase();
   const wantH264 = normalizedCodec === 'AUTO' || normalizedCodec === 'H264';
   const wantH265 = normalizedCodec === 'AUTO' || normalizedCodec === 'H265' || normalizedCodec === 'HEVC';
-  if ((!wantH264 && !wantH265) || !navigator.mediaCapabilities?.decodingInfo) {
+  if (!wantH264 && !wantH265) {
     await applyOfferCandidates(pc, offer, [applyOpusStereo(offer.sdp), offer.sdp]);
     return { hevcLevel: null };
   }
 
-  const { pixelWidth: width, pixelHeight: height } = display;
   const replacements = new Map();
   let h264Work = Promise.resolve();
-  if (wantH264) {
+  if (wantH264 && globalThis.navigator?.mediaCapabilities?.decodingInfo && hasValidVideoGeometry(display, fps)) {
+    const { pixelWidth: width, pixelHeight: height } = display;
     const blocks = Math.ceil(width / 16) * Math.ceil(height / 16);
     const targetIdx = levels.findIndex(([, frame, second]) => blocks <= frame && blocks * fps <= second);
     const maxIdx = targetIdx === -1 ? levels.length - 1 : targetIdx;
@@ -294,10 +310,17 @@ export async function setViewerOffer(pc, display, fps, codec, preferHdr = false)
     : Promise.resolve(null);
 
   const [, verifiedMainLevel, verifiedMain10Level] = await Promise.all([h264Work, hevcMainWork, hevcMain10Work]);
+  const targetLevel = h265PTs.size ? requiredHEVCLevel(display, fps) : null;
+  const effectiveMainLevel = targetLevel !== null
+    ? Math.min(maxHEVCLevel, Math.max(verifiedMainLevel ?? 0, targetLevel))
+    : null;
+  const effectiveMain10Level = preferHdr && targetLevel !== null
+    ? Math.min(maxHEVCLevel, Math.max(verifiedMain10Level ?? 0, targetLevel))
+    : null;
 
   const sdpWithH264 = applyH264LevelUpgrades(offer.sdp, replacements);
-  let sdpWithVideo = applyHEVCLevelUpgrade(sdpWithH264, h265PTs, verifiedMainLevel, '1');
-  if (preferHdr) sdpWithVideo = applyHEVCLevelUpgrade(sdpWithVideo, h265PTs, verifiedMain10Level, '2');
+  let sdpWithVideo = applyHEVCLevelUpgrade(sdpWithH264, h265PTs, effectiveMainLevel, '1');
+  if (preferHdr) sdpWithVideo = applyHEVCLevelUpgrade(sdpWithVideo, h265PTs, effectiveMain10Level, '2');
   const sdpWithAll = applyOpusStereo(sdpWithVideo);
 
   await applyOfferCandidates(pc, offer, [
@@ -308,7 +331,7 @@ export async function setViewerOffer(pc, display, fps, codec, preferHdr = false)
     applyOpusStereo(offer.sdp),
     offer.sdp,
   ]);
-  return { hevcLevel: preferHdr ? (verifiedMain10Level ?? verifiedMainLevel) : verifiedMainLevel };
+  return { hevcLevel: preferHdr ? effectiveMain10Level : effectiveMainLevel };
 }
 
 export function createJitterBufferController(pc, isActive, options = {}) {

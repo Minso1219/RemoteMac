@@ -4,6 +4,117 @@ import XCTest
 @testable import TailRemote
 
 final class BinaryInputTests: XCTestCase {
+    private static func makeTextMessage(_ text: String) throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["type": "text", "text": text])
+    }
+
+    private func assertTextEvents(
+        _ events: [CGEvent],
+        segments: [(key: Int64, text: String)],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(events.count, segments.count * 2, file: file, line: line)
+        for (index, event) in events.prefix(segments.count * 2).enumerated() {
+            let segment = segments[index / 2]
+            XCTAssertEqual(event.type, index.isMultiple(of: 2) ? .keyDown : .keyUp, file: file, line: line)
+            XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), segment.key, file: file, line: line)
+            XCTAssertEqual(event.flags, [], file: file, line: line)
+            guard segment.key == 0 else { continue }
+            var units = [UInt16](repeating: 0, count: 32)
+            var count = 0
+            let capacity = units.count
+            event.keyboardGetUnicodeString(maxStringLength: capacity, actualStringLength: &count, unicodeString: &units)
+            XCTAssertEqual(Array(units.prefix(count)), Array(segment.text.utf16), file: file, line: line)
+        }
+    }
+
+    @MainActor
+    func testTextInjectionEmptyAndSingleSegmentAreSynchronous() throws {
+        var posted: [CGEvent] = []
+        let session = PlatformInputSession(bounds: .zero) { posted.append($0) }
+
+        session.handleDirect(try Self.makeTextMessage(""))
+        XCTAssertTrue(posted.isEmpty)
+        session.handleDirect(try Self.makeTextMessage("Hi 👋"))
+        assertTextEvents(posted, segments: [(0, "Hi 👋")])
+    }
+
+    @MainActor
+    func testTextInjectionPreservesGraphemesAndMessageOrder() async throws {
+        let fullChunk = "1234567890123456"
+        let ordinary = "12345678901234"
+        let graphemes = "👩‍💻e\u{301}"
+        let segments: [(Int64, String)] = [
+            (0, fullChunk), (0, ordinary), (0, graphemes), (0x24, ""), (0, "a"),
+            (0x24, ""), (0, "b"), (0x24, ""), (0x30, ""), (0, "x"), (0, "next"),
+        ]
+        let finished = expectation(description: "All queued text was posted")
+        var posted: [CGEvent] = []
+        let session = PlatformInputSession(bounds: .zero, textChunkDelayNs: 0) {
+            posted.append($0)
+            if posted.count == segments.count * 2 { finished.fulfill() }
+        }
+
+        session.handleDirect(try Self.makeTextMessage(fullChunk + ordinary + graphemes + "\r\na\rb\n\tx"))
+        session.handleDirect(try Self.makeTextMessage("next"))
+        await fulfillment(of: [finished], timeout: 1)
+        assertTextEvents(posted, segments: segments)
+    }
+
+    @MainActor
+    func testTextInjectionSplitsOversizedGraphemeBetweenScalars() async throws {
+        let first = "👩" + String(repeating: "\u{200D}👩", count: 4) + "\u{200D}"
+        let second = "👩\u{200D}👩"
+        let grapheme = first + second
+        XCTAssertEqual(grapheme.count, 1)
+        let finished = expectation(description: "Oversized grapheme was posted")
+        var posted: [CGEvent] = []
+        let session = PlatformInputSession(bounds: .zero, textChunkDelayNs: 0) {
+            posted.append($0)
+            if posted.count == 6 { finished.fulfill() }
+        }
+
+        session.handleDirect(try Self.makeTextMessage(grapheme + "!"))
+        await fulfillment(of: [finished], timeout: 1)
+        assertTextEvents(posted, segments: [(0, first), (0, second), (0, "!")])
+    }
+
+    @MainActor
+    func testReleaseHeldCancelsPendingTextAndClearsQueue() async throws {
+        let replacement = try Self.makeTextMessage("fresh\t")
+        let finished = expectation(description: "Replacement text was posted")
+        var posted: [CGEvent] = []
+        var cancel: (() -> Void)?
+        let session = PlatformInputSession(bounds: .zero, textChunkDelayNs: 0) {
+            posted.append($0)
+            if posted.count == 2 { cancel?() }
+            if posted.count == 6 { finished.fulfill() }
+        }
+        cancel = { [weak session] in
+            session?.releaseHeld()
+            session?.handleDirect(replacement)
+        }
+
+        session.handleDirect(try Self.makeTextMessage("first\nremaining"))
+        session.handleDirect(try Self.makeTextMessage("queued"))
+        await fulfillment(of: [finished], timeout: 1)
+        assertTextEvents(posted, segments: [(0, "first"), (0, "fresh"), (0x30, "")])
+    }
+
+    @MainActor
+    func testSetDisplayCancelsPendingText() async throws {
+        let unexpected = expectation(description: "Cancelled text was posted")
+        unexpected.isInverted = true
+        let session = PlatformInputSession(bounds: .zero, textChunkDelayNs: 0) { _ in
+            unexpected.fulfill()
+        }
+
+        session.handleDirect(try Self.makeTextMessage("first\nremaining"))
+        session.setDisplay(CGMainDisplayID())
+        await fulfillment(of: [unexpected], timeout: 0.05)
+    }
+
     func testDecodeMouseMove() {
         // type=0x01, mods=0x05 (Shift|Alt), x=0x8000 (32768), y=0xFFFF (65535), seq=0x01020304
         let bytes: [UInt8] = [

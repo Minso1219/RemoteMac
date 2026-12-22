@@ -360,7 +360,10 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       y = (clientY - frame.top) / Math.max(1, frame.height - 1);
     return { x: clamp(x), y: clamp(y) };
   }
-  function pointer(action, button, flags = 0, detail = 0) {
+  let explicitClickButtons = 0;
+  function pointer(action, button, flags = 0, detail = 0, { forceSingleClick, explicitClickCount } = {}) {
+    const buttonBit = buttonBits[button];
+    if (forceSingleClick) detail = 1;
     if (action === 'down') {
       const now = performance.now();
       const frame = zoom.frame;
@@ -374,9 +377,12 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
           ? Math.min(3, lastClick.count + 1)
           : 1);
       lastClick = { ...state.pos, button, count, at: now };
-      state.buttons |= buttonBits[button];
+      if (forceSingleClick || explicitClickCount) explicitClickButtons |= buttonBit;
+      state.buttons |= buttonBit;
     } else if (action === 'up') {
-      state.buttons &= ~buttonBits[button];
+      explicitClickCount ||= Boolean(explicitClickButtons & buttonBit);
+      explicitClickButtons &= ~buttonBit;
+      state.buttons &= ~buttonBit;
     }
     const event = {
       type: 'pointer',
@@ -387,6 +393,8 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       clickCount: detail || lastClick.count || 1,
       modifiers: flags,
     };
+    if (forceSingleClick) event.forceSingleClick = true;
+    if (explicitClickCount) event.explicitClickCount = true;
     send(event);
     renderCursor();
   }
@@ -671,6 +679,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     clearHudAvoidance,
     moveTrackpad,
     cancelGesture,
+    sendText,
     cancelSoftKeyboard,
     isTouchGestureActive,
     openSoftKeyboard,
@@ -733,7 +742,9 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     }
     state.buttons = 0;
     wireButtons = 0;
-    cancelGesture();
+    explicitClickButtons = 0;
+    cancelGesture(false);
+    renderCursor();
   }
   function sendSas() {
     releaseAll();
@@ -757,6 +768,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     openSoftKeyboard,
     closeSoftKeyboard,
     isSoftKeyboardOpen,
+    sendText,
     getAnchorClientY() {
       const { frame } = zoom;
       if (!frame) return null;
@@ -803,23 +815,6 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     },
     syncCursor() {
       renderCursor();
-    },
-    mouseButtonDown(button) {
-      if (!zoom.frame || !buttonBits[button]) return;
-      moveTrackpad(0, 0);
-      if (!(state.buttons & buttonBits[button])) pointer('down', button, modifiers());
-    },
-    mouseButtonUp(button) {
-      if (state.buttons & buttonBits[button]) pointer('up', button, modifiers());
-    },
-    dragTrackpad(dx, dy) {
-      if (!zoom.frame) return;
-      moveTrackpad(dx, dy);
-      pointer('move', 0, modifiers());
-    },
-    scroll(dx, dy) {
-      if (!zoom.frame) return;
-      send({ type: 'wheel', ...state.pos, dx, dy, modifiers: modifiers() });
     },
   };
 }

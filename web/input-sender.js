@@ -177,13 +177,20 @@ export function inputSender(channel, mouseChannel) {
     const ux = toU16(event.x);
     const uy = toU16(event.y);
     const mods = (event.modifiers || 0) & 0xff;
-    buttonView.setUint8(0, event.action === 'down' ? BIN_MOUSE_DOWN : BIN_MOUSE_UP);
-    buttonView.setUint8(1, mods);
-    buttonView.setUint8(2, (event.button || 0) & 0xff);
-    buttonView.setUint16(3, ux, true);
-    buttonView.setUint16(5, uy, true);
-    buttonView.setUint32(7, nextPointerSeq(), true);
-    channel.send(buttonBuf);
+    const seq = nextPointerSeq();
+    if (event.forceSingleClick || event.explicitClickCount) {
+      const { forceSingleClick, explicitClickCount, ...packet } = event;
+      if (forceSingleClick) packet.clickCount = 1;
+      channel.send(JSON.stringify({ ...packet, seq }));
+    } else {
+      buttonView.setUint8(0, event.action === 'down' ? BIN_MOUSE_DOWN : BIN_MOUSE_UP);
+      buttonView.setUint8(1, mods);
+      buttonView.setUint8(2, (event.button || 0) & 0xff);
+      buttonView.setUint16(3, ux, true);
+      buttonView.setUint16(5, uy, true);
+      buttonView.setUint32(7, seq, true);
+      channel.send(buttonBuf);
+    }
     lastSentX = ux;
     lastSentY = uy;
     lastSentMods = mods;

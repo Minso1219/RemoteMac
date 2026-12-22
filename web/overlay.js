@@ -348,6 +348,7 @@ export function initOverlay({
     const hud = $('statsHud');
     const showHud = Boolean(getPrefs()?.hud);
     hud.hidden = !showHud;
+    $('hudButton').setAttribute('aria-pressed', String(showHud));
     if (showHud) {
       $('statsHudText').textContent = t('hud.connecting');
       $('statsHudDot').className = 'hudDot';
@@ -512,7 +513,7 @@ export function initOverlay({
       `ice=${session?.pc?.iceConnectionState || ice}`,
       `conn=${session?.pc?.connectionState || conn}`,
     ];
-    if (prefs) statusParts.push(`codec=${prefs.codec}, fps=${prefs.fps}, mode=${prefs.dataSaver ? 'dataSaver' : 'auto'}`);
+    if (prefs) statusParts.push(`codec=${prefs.codec}, fps=${prefs.fps ?? 'auto'}, bitrate=${prefs.bitrateTier}, mode=${prefs.dataSaver ? 'dataSaver' : 'auto'}`);
     if (host?.networkPath) statusParts.push(`path=${host.networkPath}`);
     if (host?.virtualDisplayDriverDisabled) statusParts.push('vdd=disabled');
     if (diag.hostErrorCode) statusParts.push(`hostCause=${diag.hostErrorCode}`);

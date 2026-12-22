@@ -8,11 +8,13 @@ final class PlatformDisplays {
         let width: Int
         let height: Int
         let hiDPI: Bool
+        let mirror: Bool
 
-        var dictionary: [String: Any] { ["width": width, "height": height, "hiDPI": hiDPI] }
+        var dictionary: [String: Any] { ["width": width, "height": height, "hiDPI": hiDPI, "mirror": mirror] }
 
-        init(width: Int, height: Int, hiDPI: Bool) {
+        init(width: Int, height: Int, hiDPI: Bool, mirror: Bool = false) {
             self.width = width; self.height = height; self.hiDPI = hiDPI
+            self.mirror = mirror
         }
 
         init?(dictionary dict: [String: Any]) {
@@ -20,6 +22,7 @@ final class PlatformDisplays {
                   let h = JSONObject.int(dict, "height"),
                   let d = JSONObject.bool(dict, "hiDPI") else { return nil }
             width = w; height = h; hiDPI = d
+            mirror = JSONObject.bool(dict, "mirror") ?? false
         }
     }
 
@@ -55,6 +58,7 @@ final class PlatformDisplays {
     private var monitor: TVVirtualMonitor?
     private var configuringVirtual = false
     private var settings = Settings()
+    private var mirroredPhysicalSnapshot: (bounds: [CGDirectDisplayID: CGRect], modes: [CGDirectDisplayID: CGDisplayMode])?
     var virtualDisplayIDProvider: (() -> CGDirectDisplayID?)?
     var displayModeProvider: ((CGDirectDisplayID) -> PlatformDisplayMode?)?
     var applyVirtualHook: ((Int, Int, Bool) async throws -> Void)?
@@ -62,6 +66,10 @@ final class PlatformDisplays {
 
     private var activeVirtualDisplayID: CGDirectDisplayID? {
         virtualDisplayIDProvider?() ?? monitor?.displayID
+    }
+
+    var isVirtualMirrored: Bool {
+        settings.virtualDisplay?.mirror == true || mirroredPhysicalSnapshot != nil
     }
 
     private func currentMode(for id: CGDirectDisplayID) -> PlatformDisplayMode? {
@@ -119,36 +127,43 @@ final class PlatformDisplays {
 
     func restoreVirtual() async throws {
         if let saved = try loadSavedVirtualSpec() {
+            if saved.mirror {
+                try removeVirtual()
+                return
+            }
             let normalized = Self.normalizedVirtualLogicalSize(width: saved.width, height: saved.height, hiDPI: saved.hiDPI)
             let spec = normalized.map { VirtualSpec(width: $0.width, height: $0.height, hiDPI: saved.hiDPI) } ?? saved
             try await applyVirtual(spec)
         }
     }
 
-    func setVirtual(width: Int, height: Int, hiDPI: Bool) async throws {
+    func setVirtual(width: Int, height: Int, hiDPI: Bool, mirror: Bool = false) async throws {
         let normalized = try Self.validatedVirtualLogicalSize(width: width, height: height, hiDPI: hiDPI)
-        let spec = VirtualSpec(width: normalized.width, height: normalized.height, hiDPI: hiDPI)
+        let spec = VirtualSpec(width: normalized.width, height: normalized.height, hiDPI: hiDPI, mirror: mirror)
         try await applyVirtual(spec)
         var next = settings
         next.virtualDisplay = spec
         next.originalModes?["virtual"] = nil
         next.appliedModes?["virtual"] = nil
+        settings = next
         try save(next)
     }
 
     func removeVirtual() throws {
         guard !configuringVirtual else { throw PlatformError("A virtual display change is in progress.", status: 409) }
+        try unmirrorPhysicalDisplays()
+        removeVirtualHook?()
+        monitor = nil
         var next = settings
         next.virtualDisplay = nil
         next.originalModes?["virtual"] = nil
         next.appliedModes?["virtual"] = nil
+        settings = next
         try save(next)
-        removeVirtualHook?()
-        monitor = nil
     }
 
     @inline(never)
-    private func prepareVirtualApply(_ spec: VirtualSpec) throws -> (
+    private func prepareVirtualApply(_ spec: VirtualSpec, useRightEdge: Bool) throws -> (
         display: TVVirtualMonitor,
         bounds: [CGDirectDisplayID: CGRect],
         savedModes: [CGDirectDisplayID: CGDisplayMode],
@@ -158,7 +173,7 @@ final class PlatformDisplays {
         guard (1...limit).contains(spec.width), (1...limit).contains(spec.height) else {
             throw PlatformError("Display dimensions must be between 1 and \(limit) pixels per side.")
         }
-        let desktop = NSScreen.screens.compactMap(\.platformDisplayID).filter { $0 != monitor?.displayID }
+        let desktop = onlineDisplays().filter { $0 != monitor?.displayID }
         var bounds: [CGDirectDisplayID: CGRect] = [:]
         var savedModes: [CGDirectDisplayID: CGDisplayMode] = [:]
         var rightEdge: CGFloat = 0
@@ -168,7 +183,8 @@ final class PlatformDisplays {
             if rect.maxX > rightEdge { rightEdge = rect.maxX }
             if let m = CGDisplayCopyDisplayMode(pid) { savedModes[pid] = m }
         }
-        let origin = monitor.map { CGDisplayBounds($0.displayID).origin } ?? CGPoint(x: rightEdge, y: 0)
+        let origin = (useRightEdge ? nil : monitor.map { CGDisplayBounds($0.displayID).origin })
+            ?? CGPoint(x: rightEdge, y: 0)
         guard let display = monitor ?? TVVirtualMonitor(name: "TailRemote Display"),
               display.configure(width: UInt(spec.width), height: UInt(spec.height), hiDPI: spec.hiDPI) else {
             throw PlatformError("macOS could not activate the requested virtual display mode.")
@@ -203,8 +219,98 @@ final class PlatformDisplays {
         }
     }
 
+    private func configureMirroring(_ changes: (CGDisplayConfigRef) throws -> Void) throws {
+        var pending: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&pending) == .success, let config = pending else {
+            throw PlatformError("Cannot configure displays.")
+        }
+        do {
+            try changes(config)
+        } catch {
+            CGCancelDisplayConfiguration(config)
+            throw error
+        }
+        guard CGCompleteDisplayConfiguration(config, .forSession) == .success else {
+            throw PlatformError("Could not apply the display layout.")
+        }
+    }
+
+    private func promoteVirtualToMain(_ id: CGDirectDisplayID, width: Int) throws {
+        try configureMirroring { config in
+            guard CGConfigureDisplayMirrorOfDisplay(config, id, kCGNullDirectDisplay) == .success else {
+                throw PlatformError("Could not prepare the virtual display as primary.")
+            }
+            guard CGConfigureDisplayOrigin(config, id, 0, 0) == .success else {
+                throw PlatformError("Could not set the virtual display as primary.")
+            }
+            var offsetX = Int32(max(1, width))
+            for pid in onlineDisplays() where pid != id {
+                guard CGConfigureDisplayMirrorOfDisplay(config, pid, kCGNullDirectDisplay) == .success else {
+                    throw PlatformError("Could not separate physical displays before mirroring.")
+                }
+                guard CGConfigureDisplayOrigin(config, pid, offsetX, 0) == .success else {
+                    throw PlatformError("Could not reposition physical displays before mirroring.")
+                }
+                let w = Int32(max(1, Int(CGDisplayBounds(pid).width.rounded())))
+                offsetX &+= w
+            }
+        }
+    }
+
+    private func mirrorPhysicalDisplays(onto id: CGDirectDisplayID, width: Int) async throws {
+        let physicalIDs = onlineDisplays().filter { $0 != id }
+        guard !physicalIDs.isEmpty else { return }
+        try promoteVirtualToMain(id, width: width)
+        var lastMirrored = false
+        for attempt in 0..<4 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+            }
+            try configureMirroring { config in
+                guard CGConfigureDisplayMirrorOfDisplay(config, id, kCGNullDirectDisplay) == .success else {
+                    throw PlatformError("Could not set the virtual display as the mirror source.")
+                }
+                guard CGConfigureDisplayOrigin(config, id, 0, 0) == .success else {
+                    throw PlatformError("Could not keep the virtual display as primary.")
+                }
+                for pid in physicalIDs {
+                    guard CGConfigureDisplayMirrorOfDisplay(config, pid, id) == .success else {
+                        throw PlatformError("Could not mirror the physical displays.")
+                    }
+                }
+            }
+            lastMirrored = physicalIDs.allSatisfy { CGDisplayMirrorsDisplay($0) == id }
+            if lastMirrored { return }
+        }
+        if !lastMirrored {
+            throw PlatformError("macOS did not mirror the physical display onto the virtual display.")
+        }
+    }
+
+    private func unmirrorPhysicalDisplays() throws {
+        guard let snapshot = mirroredPhysicalSnapshot else { return }
+        try configureMirroring { config in
+            for pid in onlineDisplays() where pid != monitor?.displayID {
+                if CGDisplayMirrorsDisplay(pid) != kCGNullDirectDisplay {
+                    guard CGConfigureDisplayMirrorOfDisplay(config, pid, kCGNullDirectDisplay) == .success else {
+                        throw PlatformError("Could not unmirror the physical displays.")
+                    }
+                }
+                if let origin = snapshot.bounds[pid]?.origin {
+                    guard CGConfigureDisplayOrigin(config, pid, Int32(origin.x), Int32(origin.y)) == .success else {
+                        throw PlatformError("Could not restore the physical display positions.")
+                    }
+                }
+            }
+        }
+        restoreSavedModes(snapshot.modes)
+        mirroredPhysicalSnapshot = nil
+    }
+
     private func apply(_ spec: VirtualSpec) async throws {
-        let prepared = try prepareVirtualApply(spec)
+        let previousSnapshot = mirroredPhysicalSnapshot
+        try unmirrorPhysicalDisplays()
+        let prepared = try prepareVirtualApply(spec, useRightEdge: previousSnapshot != nil)
         let display = prepared.display
         let id = display.displayID
         try extendDisplay(id, origin: prepared.origin, bounds: prepared.bounds)
@@ -231,6 +337,15 @@ final class PlatformDisplays {
         }
         if CGDisplayIsInMirrorSet(id) != 0 { try extendDisplay(id, origin: prepared.origin, bounds: prepared.bounds) }
         restoreSavedModes(prepared.savedModes)
+        if spec.mirror {
+            mirroredPhysicalSnapshot = previousSnapshot ?? (prepared.bounds, prepared.savedModes)
+            do {
+                try await mirrorPhysicalDisplays(onto: id, width: spec.width)
+            } catch {
+                try? unmirrorPhysicalDisplays()
+                throw error
+            }
+        }
         monitor = display
     }
 
@@ -293,7 +408,7 @@ final class PlatformDisplays {
         return NSScreen.screens.compactMap(\.platformDisplayID).first { stableID($0) == id }
     }
 
-    func match(_ id: CGDirectDisplayID, width: Int, height: Int, hiDPI: Bool) async throws {
+    func match(_ id: CGDirectDisplayID, width: Int, height: Int, hiDPI: Bool, mirror: Bool? = nil) async throws {
         guard let key = stableID(id) else {
             throw PlatformError("This display is unavailable.", status: 404)
         }
@@ -304,11 +419,16 @@ final class PlatformDisplays {
                 throw PlatformError("This display is unavailable.", status: 404)
             }
             let scale = hiDPI ? 2 : 1
+            let layout = mirror ?? settings.virtualDisplay?.mirror ?? isVirtualMirrored
             if (normalized.width, normalized.height) == (current.width, current.height),
-               current.pixelWidth == current.width * scale && current.pixelHeight == current.height * scale { return }
-            let spec = VirtualSpec(width: normalized.width, height: normalized.height, hiDPI: hiDPI)
+               current.pixelWidth == current.width * scale, current.pixelHeight == current.height * scale,
+               layout == isVirtualMirrored { return }
+            let spec = VirtualSpec(width: normalized.width, height: normalized.height, hiDPI: hiDPI, mirror: layout)
             try await applyVirtual(spec)
-            let next = recordingOriginal(current, applied: currentMode(for: id), for: key)
+            var next = recordingOriginal(current, applied: currentMode(for: id), for: key)
+            let baseline = next.virtualDisplay ?? spec
+            next.virtualDisplay = VirtualSpec(width: baseline.width, height: baseline.height, hiDPI: baseline.hiDPI, mirror: layout)
+            settings = next
             try save(next)
             return
         }
@@ -363,6 +483,15 @@ final class PlatformDisplays {
     }
 
     func restoreMatchedModes() async {
+        while configuringVirtual {
+            do { try await Task.sleep(for: .milliseconds(50)) }
+            catch { return }
+        }
+        guard !Task.isCancelled else { return }
+        if activeVirtualDisplayID != nil, isVirtualMirrored {
+            try? removeVirtual()
+            guard activeVirtualDisplayID == nil else { return }
+        }
         restorePhysicalModes()
         guard let id = activeVirtualDisplayID, settings.originalModes?["virtual"] != nil else { return }
         try? await restoreMode(id, onlyIfUnchanged: true)
@@ -383,7 +512,8 @@ final class PlatformDisplays {
         var restoredVirtual: VirtualSpec?
         if !original.matches(current) {
             if id == activeVirtualDisplayID {
-                let spec = VirtualSpec(width: original.width, height: original.height, hiDPI: original.pixelWidth > original.width)
+                let spec = VirtualSpec(width: original.width, height: original.height,
+                                       hiDPI: original.pixelWidth > original.width, mirror: isVirtualMirrored)
                 try await applyVirtual(spec)
                 restoredVirtual = spec
             } else {
@@ -414,7 +544,9 @@ final class PlatformDisplays {
             "primary": id == CGMainDisplayID(), "isVirtual": virtual,
             "canRestore": settings.originalModes?[key].map { !$0.matches(mode) } ?? false,
         ]
-        if !virtual, let cgMode {
+        if virtual {
+            info["mirrored"] = isVirtualMirrored
+        } else if let cgMode {
             info["modes"] = PlatformDisplayMode.compatibleModes(on: id, current: cgMode)
         }
         return info

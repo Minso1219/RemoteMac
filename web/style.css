@@ -107,17 +107,34 @@ p {
   font-size: 13px;
   color: var(--faint);
 }
+html,
+body.view-mode {
+  overscroll-behavior: none;
+  width: 100%;
+  height: 100%;
+}
 body.view-mode {
   background: #09090b;
   color: #f4f4f5;
   color-scheme: dark;
   overflow: hidden;
+}
+body.view-mode.touch-mode {
+  position: fixed;
+  inset: 0;
   touch-action: none;
 }
 #viewer {
   position: fixed;
   inset: 0;
   touch-action: none;
+}
+#viewer:is(:fullscreen, :-webkit-full-screen) {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: #09090b;
 }
 #stage {
   overflow: hidden;
@@ -366,6 +383,8 @@ body.view-mode {
   padding: 5px;
   white-space: nowrap;
   max-width: calc(100% - 16px);
+  overflow-x: auto;
+  scrollbar-width: none;
   color: #f4f4f5;
   background: rgba(18, 18, 22, 0.62);
   -webkit-backdrop-filter: blur(12px) saturate(140%);
@@ -461,8 +480,7 @@ body.view-mode {
 #full[data-fullscreen='true'] .icon-exit {
   display: block;
 }
-#toolbar #pinBarButton,
-#toolbar #updateButton {
+#toolbar .iconOnly {
   width: 30px;
   padding: 0;
   justify-content: center;
@@ -626,7 +644,8 @@ body.view-mode {
   transform: rotate(0deg);
 }
 #toolbar #pinBarButton[aria-pressed='true'],
-#toolbar #mouseButton[aria-pressed='true'] {
+#toolbar #mouseButton[aria-pressed='true'],
+#toolbar #hudButton[aria-pressed='true'] {
   background: rgba(59, 130, 246, 0.28);
   color: #93c5fd;
 }
@@ -1099,268 +1118,38 @@ body.view-mode {
     display: none;
   }
 }
-#mouseDock {
-  --dock-scale: 1;
+#dockActions {
   position: absolute;
-  z-index: 2;
-  left: 50%;
-  bottom: 0;
-  transform-origin: center bottom;
-  transform: translate3d(-50%, 0, 0) scale(var(--dock-scale));
-  opacity: 1;
-  width: 178px;
-  height: calc(100px + env(safe-area-inset-bottom));
-  display: grid;
-  grid-template-columns: 62px 26px 62px;
-  align-items: stretch;
-  gap: 6px;
-  padding: 8px 8px calc(22px + env(safe-area-inset-bottom));
-  isolation: isolate;
-  background: transparent;
-  touch-action: none;
-  user-select: none;
-  -webkit-user-select: none;
-  will-change: transform, opacity;
-  transition:
-    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  z-index: 3;
+  right: max(12px, env(safe-area-inset-right));
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
-#mouseDock.dock-hidden {
-  opacity: 0;
-  transform: translate3d(-50%, 26px, 0) scale(calc(var(--dock-scale) * 0.9));
-  pointer-events: none;
-  transition:
-    transform 0.22s cubic-bezier(0.32, 0, 0.2, 1),
-    opacity 0.16s ease;
-}
-#mouseDock.dock-hidden * {
-  pointer-events: none;
-}
-#mouseDock::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  border-bottom: 0;
-  border-radius: 89px 89px 0 0 / 64px 64px 0 0;
-  background: linear-gradient(180deg, rgba(18, 18, 22, 0.5) 0%, rgba(18, 18, 22, 0.22) 100%);
+#dockActions button {
+  color: #f4f4f5;
+  background: rgba(20, 20, 24, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.22);
   -webkit-backdrop-filter: blur(12px) saturate(140%);
   backdrop-filter: blur(12px) saturate(140%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 64px, transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 0%, #000 64px, transparent 100%);
-  pointer-events: none;
-  transition:
-    border-color 0.2s cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 0.2s cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
-#dockKeyboard {
-  position: absolute;
-  z-index: 2;
-  left: 50%;
-  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 16px);
-  width: 46px;
-  height: 46px;
-  padding: 0;
+#dockActions button {
   display: grid;
   place-items: center;
-  border-radius: 999px;
-  background: rgba(18, 18, 22, 0.44);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
-  backdrop-filter: blur(12px) saturate(140%);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  color: rgba(244, 244, 245, 0.92);
-  box-shadow:
-    0 8px 24px rgba(0, 0, 0, 0.26),
-    inset 0 1px 0 rgba(255, 255, 255, 0.18);
-  touch-action: none;
-  user-select: none;
-  -webkit-user-select: none;
-  opacity: 1;
-  transform: translate3d(101px, 0, 0) scale(1);
-  will-change: transform, opacity;
-  transition:
-    opacity 0.18s ease,
-    transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
-}
-#dockKeyboard.dock-hidden {
-  opacity: 0;
-  transform: translate3d(101px, 18px, 0) scale(0.86);
-  pointer-events: none;
-}
-#viewer:has(#mouseDock.dragging) #dockKeyboard {
-  opacity: 0;
-  transform: translate3d(101px, 0, 0) scale(0.86);
-  pointer-events: none;
-}
-#dockKeyboard:active {
-  transform: translate3d(101px, 0, 0) scale(0.94);
-  background: rgba(59, 130, 246, 0.36);
-  border-color: rgba(96, 165, 250, 0.65);
-}
-@media (min-width: 390px) {
-  #mouseDock {
-    --dock-scale: 1.12;
-  }
-  #dockKeyboard {
-    transform: translate3d(112px, 0, 0) scale(1);
-  }
-  #dockKeyboard.dock-hidden {
-    transform: translate3d(112px, 18px, 0) scale(0.86);
-  }
-  #viewer:has(#mouseDock.dragging) #dockKeyboard {
-    transform: translate3d(112px, 0, 0) scale(0.86);
-  }
-  #dockKeyboard:active {
-    transform: translate3d(112px, 0, 0) scale(0.94);
-  }
-}
-@media (min-width: 430px) {
-  #mouseDock {
-    --dock-scale: 1.16;
-  }
-  #dockKeyboard {
-    transform: translate3d(116px, 0, 0) scale(1);
-  }
-  #dockKeyboard.dock-hidden {
-    transform: translate3d(116px, 18px, 0) scale(0.86);
-  }
-  #viewer:has(#mouseDock.dragging) #dockKeyboard {
-    transform: translate3d(116px, 0, 0) scale(0.86);
-  }
-  #dockKeyboard:active {
-    transform: translate3d(116px, 0, 0) scale(0.94);
-  }
-}
-#dockKeyboard.dock-solo {
-  transform: translate3d(-23px, 0, 0) scale(1);
-}
-#dockKeyboard.dock-solo.dock-hidden {
-  transform: translate3d(-23px, 18px, 0) scale(0.86);
-}
-#dockKeyboard.dock-solo:active {
-  transform: translate3d(-23px, 0, 0) scale(0.94);
-}
-#dockKeyboard[hidden] {
-  display: none;
-}
-#dockKeyboard .icon {
-  width: 20px;
-  height: 20px;
-}
-#mouseDock .mouseKey {
-  min-width: 0;
+  width: 42px;
+  height: 42px;
   padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  touch-action: none;
+  border-radius: 50%;
+  touch-action: manipulation;
 }
-#mouseDock .mouseKey:active {
-  transform: none;
+#dockActions .icon {
+  width: 18px;
+  height: 18px;
 }
-#mouseDock .mouseKeyArt {
-  display: block;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-}
-#mouseDock .mouseLeft {
-  clip-path: path('M0 56A81 56 0 0 1 40.80 7.38A15.5 15.5 0 0 1 62 21.80V60.5A9.5 9.5 0 0 1 52.5 70H14A14 14 0 0 1 0 56Z');
-}
-#mouseDock .mouseRight {
-  clip-path: path('M62 56A81 56 0 0 0 21.20 7.38A15.5 15.5 0 0 0 0 21.80V60.5A9.5 9.5 0 0 0 9.5 70H48A14 14 0 0 0 62 56Z');
-}
-#mouseDock .mouseRight .mouseKeyArt {
-  transform: scaleX(-1);
-}
-#mouseDock .mouseKey .keyShape {
-  fill: rgba(16, 16, 20, 0.3);
-  stroke: rgba(255, 255, 255, 0.24);
-  stroke-width: 1;
-  transition:
-    fill 0.2s cubic-bezier(0.22, 1, 0.36, 1),
-    stroke 0.2s cubic-bezier(0.22, 1, 0.36, 1);
-}
-#mouseDock .mouseKey.held,
-#mouseDock .mouseKey[aria-pressed='true'] {
-  background: transparent;
-}
-#mouseDock .mouseKey.held .keyShape,
-#mouseDock .mouseKey[aria-pressed='true'] .keyShape {
-  fill: rgba(59, 130, 246, 0.36);
-  stroke: rgba(96, 165, 250, 0.72);
-}
-#mouseDock .mouseWheel {
-  position: relative;
-  margin: 6px 0;
-  border-radius: 999px;
-  background: linear-gradient(
-    180deg,
-    rgba(12, 12, 16, 0.42) 0%,
-    rgba(48, 48, 58, 0.46) 32%,
-    rgba(64, 64, 76, 0.5) 50%,
-    rgba(48, 48, 58, 0.46) 68%,
-    rgba(12, 12, 16, 0.42) 100%
-  );
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  box-shadow:
-    inset 0 2px 4px rgba(0, 0, 0, 0.36),
-    inset 0 -2px 4px rgba(0, 0, 0, 0.36);
-  overflow: hidden;
-  touch-action: none;
-  cursor: ns-resize;
-  transition:
-    background-color 0.2s cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 0.2s cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 0.2s cubic-bezier(0.22, 1, 0.36, 1);
-}
-#mouseDock .mouseWheel .wheelRidges {
-  position: absolute;
-  inset: 5px 4px;
-  border-radius: 999px;
-  background-image: repeating-linear-gradient(
-    to bottom,
-    rgba(255, 255, 255, 0.36) 0px,
-    rgba(255, 255, 255, 0.36) 1.5px,
-    transparent 1.5px,
-    transparent 6px
-  );
-  background-position: 0 var(--wheel-offset, 0px);
-  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 22%, #000 78%, transparent);
-  mask-image: linear-gradient(to bottom, transparent, #000 22%, #000 78%, transparent);
-  pointer-events: none;
-  transition: opacity 0.2s cubic-bezier(0.22, 1, 0.36, 1);
-}
-#mouseDock .mouseWheel.held,
-#mouseDock .mouseWheel.scrolling {
-  border-color: rgba(96, 165, 250, 0.72);
-  box-shadow:
-    0 0 0 1px rgba(96, 165, 250, 0.35),
-    inset 0 2px 5px rgba(0, 0, 0, 0.55),
-    inset 0 -2px 5px rgba(0, 0, 0, 0.55);
-}
-#mouseDock.cursor-under::before {
-  background: transparent;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  border-color: rgba(255, 255, 255, 0.72);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
-}
-#mouseDock.cursor-under .mouseKey:not(.held):not([aria-pressed='true']) .keyShape {
-  fill: transparent;
-  stroke: rgba(255, 255, 255, 0.62);
-}
-#mouseDock.cursor-under .mouseWheel {
-  background: transparent;
-  border-color: rgba(255, 255, 255, 0.68);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4);
-}
-#mouseDock.cursor-under .mouseWheel .wheelRidges {
-  opacity: 0.75;
+#dockActions button:active {
+  background: rgba(37, 99, 235, 0.72);
 }
 #revealBar {
   --reveal-fill: rgba(255, 255, 255, 0.88);
@@ -1492,7 +1281,8 @@ dialog {
   --accent-ink: #93c5fd;
   position: fixed;
   z-index: 3;
-  top: calc(max(12px, env(safe-area-inset-top)) + 52px);
+  --panel-top: calc(max(12px, env(safe-area-inset-top)) + 52px);
+  top: var(--panel-top);
   left: 50%;
   transform: translateX(-50%);
   margin: 0;
@@ -1508,7 +1298,7 @@ dialog {
   box-shadow:
     0 18px 50px rgba(0, 0, 0, 0.52),
     inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  max-height: calc(100dvh - 80px);
+  max-height: calc(100dvh - var(--panel-top) - max(12px, env(safe-area-inset-bottom)));
   overflow-y: auto;
 }
 dialog[open] {
@@ -1704,6 +1494,47 @@ dialog select:hover {
   border: 0;
   background: transparent;
 }
+.resolutionList {
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.resolutionHeading {
+  padding: 5px 8px;
+  color: var(--faint);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.resolutionRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+}
+.resolutionRow[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.resolutionRow[aria-pressed='true']::after {
+  content: '✓' / '';
+  margin-inline-start: auto;
+}
+.resolutionBadge {
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  font-size: 10px;
+}
 .modeActions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
 .modeActions:not(:has(> :not([hidden]))) { display: none; }
 .matchAction { flex: 999 0 auto; max-width: 100%; padding: 7px 12px; font-size: 13px; font-weight: 540; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 9px; background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.13); color: #f4f4f5; }
@@ -1847,7 +1678,7 @@ body:not(.touch-mode) .touch-only {
     display: none;
   }
   #toolbar .disp-item { padding: 0 10px; }
-  #toolbar .disp-more, #toolbar #pinBarButton, #toolbar #updateButton { width: 40px; min-width: 40px; padding: 0; }
+  #toolbar .disp-more, #toolbar .iconOnly { width: 40px; min-width: 40px; padding: 0; }
   #revealBar {
     top: max(8px, env(safe-area-inset-top));
     width: 84px;
@@ -1916,7 +1747,7 @@ body:not(.touch-mode) .touch-only {
     --relay-fill: rgba(214, 112, 112, 0.9);
   }
   dialog {
-    top: calc(max(12px, env(safe-area-inset-top)) + 56px);
+    --panel-top: calc(max(12px, env(safe-area-inset-top)) + 56px);
     width: min(368px, calc(100% - 20px));
     padding: 16px;
   }
@@ -1925,8 +1756,15 @@ body:not(.touch-mode) .touch-only {
   }
 }
 @media (max-width: 639px) {
-  #toolbar.has-quick-displays #displaySwitcher { display: none; }
+  #toolbar .divider, #toolbar.has-quick-displays #displaySwitcher { display: none; }
   #toolbar.has-quick-displays #displayButton { display: inline-flex; }
+}
+@media (max-width: 375px) {
+  #toolbar button, #toolbar .iconOnly {
+    min-width: 34px;
+    padding-inline: 6px;
+  }
+  #toolbar .iconOnly { width: 34px; }
 }
 #keyBar {
   position: fixed;
@@ -1942,6 +1780,80 @@ body:not(.touch-mode) .touch-only {
   -webkit-backdrop-filter: blur(12px) saturate(140%);
   backdrop-filter: blur(12px) saturate(140%);
   border-top: 1px solid rgba(255, 255, 255, 0.14);
+}
+#voiceDraftBar {
+  position: fixed;
+  z-index: 12;
+  left: max(8px, env(safe-area-inset-left));
+  right: max(8px, env(safe-area-inset-right));
+  bottom: var(--voice-kb-offset, 0px);
+  max-width: 520px;
+  margin: 0 auto 6px;
+  padding: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 14px;
+  background: rgba(20, 20, 24, 0.92);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(140%);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
+  pointer-events: auto;
+  touch-action: manipulation;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#voiceDraftInput {
+  display: block;
+  width: 100%;
+  height: 84px;
+  padding: 8px 10px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  resize: none;
+  border: 1px solid #82828d;
+  border-radius: 8px;
+  background: #27272d;
+  color: #f4f4f5;
+  font-size: 16px;
+  touch-action: auto;
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}
+#voiceDraftInput::placeholder {
+  color: #b9b9c2;
+}
+#voiceDraftInput:focus {
+  border-color: #8fb8ff;
+  outline: 2px solid #8fb8ff;
+  outline-offset: 1px;
+}
+.voiceDraftActions {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  margin-top: 7px;
+}
+.voiceDraftActions button {
+  min-height: 34px;
+  padding: 4px 8px;
+  font-size: 13px;
+}
+#voiceDraftClear {
+  margin-inline-end: auto;
+}
+#voiceDraftSendEnter {
+  background: #244885;
+  border-color: #5676a9;
+}
+#voiceDraftClose {
+  min-width: 34px;
+  font-size: 20px;
+  line-height: 1;
+}
+#keyBar .draftToggle .icon {
+  width: 15px;
+  height: 15px;
+  vertical-align: middle;
 }
 .keyBarRow {
   display: flex;
@@ -1966,7 +1878,8 @@ body:not(.touch-mode) .touch-only {
   font-weight: 560;
   white-space: nowrap;
 }
-#keyBar button[aria-pressed='true'] {
+#keyBar button[aria-pressed='true'],
+#keyBar button[aria-expanded='true'] {
   background: rgba(59, 130, 246, 0.42);
   border-color: rgba(96, 165, 250, 0.65);
   color: #dbeafe;
@@ -1993,19 +1906,11 @@ body:not(.touch-mode) .touch-only {
 #keyBar .keyBarArrows button:active {
   background: rgba(255, 255, 255, 0.16);
 }
-body.touch-mode #full,
 body.touch-mode #toolbar .divider {
   display: none;
 }
 body.touch-mode #toolbar .touch-only:not([hidden]) {
   display: inline-flex;
-}
-body.touch-mode #viewer:has(#mouseDock:not([hidden]):not(.dock-hidden)) #transferStack {
-  left: 50%;
-  right: auto;
-  align-items: center;
-  transform: translateX(-50%);
-  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 90px);
 }
 #viewer:has(#connection:not([hidden])) #touchCursor {
   display: none;

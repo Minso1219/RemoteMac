@@ -19,51 +19,26 @@ export function installMobileUI({
   closePanel,
   restoreStageFocus,
 }) {
-  const mouseDock = $('mouseDock');
+  const dockActions = $('dockActions');
   const dockKeyboard = $('dockKeyboard');
+  const dockVoice = $('dockVoice');
+  const dockBackspace = $('dockBackspace');
   const mouseButton = $('mouseButton');
   const keyBar = $('keyBar');
   const softKeyboard = $('softKeyboard');
-
-  function setClass(node, name, on) {
-    if (!node?.classList) return;
-    if (on) node.classList.add(name);
-    else node.classList.remove(name);
-  }
-
-  function setDockHidden(node, hidden) {
-    if (!node) return;
-    setClass(node, 'dock-hidden', hidden);
-    node.setAttribute?.('aria-hidden', String(hidden));
-    if ('inert' in node) node.inert = hidden;
-  }
-
-  let draggingCount = 0;
+  const voiceDraftBar = $('voiceDraftBar');
+  const voiceDraftInput = $('voiceDraftInput');
+  let focusTransferUntil = 0;
+  let draftTogglePointer = null;
 
   function refreshTouchMode() {
-    if (!touchViewer) {
-      mouseDock.hidden = true;
-      if (dockKeyboard) dockKeyboard.hidden = true;
-      return;
-    }
+    dockActions.hidden = !touchViewer || !keyBar.hidden || !voiceDraftBar.hidden;
+    if (!touchViewer) return;
     const prefs = getPrefs();
     if (!prefs) return;
-    const mouseOn = prefs.touch !== 'direct';
-    const kbOpen = !keyBar.hidden;
-    if (draggingCount === 0) {
-      mouseDock.style.transition = '';
-      mouseDock.style.transform = '';
-    }
-    setDockHidden(mouseDock, !mouseOn || kbOpen);
-    mouseDock.hidden = false;
-    if (dockKeyboard) {
-      setClass(dockKeyboard, 'dock-solo', !mouseOn);
-      setDockHidden(dockKeyboard, kbOpen);
-      dockKeyboard.setAttribute('aria-pressed', String(kbOpen));
-      dockKeyboard.hidden = false;
-    }
-    mouseButton.setAttribute('aria-pressed', String(mouseOn));
-    if (mouseOn) input.showCursor();
+    const trackpad = prefs.touch !== 'direct';
+    mouseButton.setAttribute('aria-pressed', String(trackpad));
+    if (trackpad) input.showCursor();
     else input.syncCursor();
   }
 
@@ -76,149 +51,6 @@ export function installMobileUI({
     restoreStageFocus?.(mouseButton);
   };
 
-  for (const btn of mouseDock.querySelectorAll('[data-mouse-btn]')) {
-    const code = Number(btn.dataset.mouseBtn);
-    let activeDrag = null;
-    const release = (e) => {
-      if (activeDrag && e?.pointerId != null && e.pointerId !== activeDrag.id) return;
-      const wasMoved = Boolean(activeDrag?.moved);
-      activeDrag = null;
-      if (wasMoved) {
-        draggingCount = Math.max(0, draggingCount - 1);
-        if (draggingCount === 0) {
-          mouseDock.classList.remove('dragging');
-          mouseDock.style.transition = 'transform 0.28s cubic-bezier(0.22, 1, 0.36, 1)';
-          mouseDock.style.transform = '';
-        }
-      }
-      if (!btn.classList.contains('held')) return;
-      btn.classList.remove('held');
-      if (e?.pointerId != null && btn.hasPointerCapture?.(e.pointerId)) {
-        btn.releasePointerCapture(e.pointerId);
-      }
-      input.mouseButtonUp(code);
-    };
-    btn.addEventListener('pointerdown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (activeDrag) return;
-      btn.classList.add('held');
-      try { btn.setPointerCapture?.(e.pointerId); } catch {}
-      activeDrag = {
-        id: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
-        lastX: e.clientX,
-        lastY: e.clientY,
-        moved: false,
-      };
-      input.mouseButtonDown(code);
-    });
-    btn.addEventListener('pointermove', (e) => {
-      if (!activeDrag || e.pointerId !== activeDrag.id) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const ox = e.clientX - activeDrag.startX;
-      const oy = e.clientY - activeDrag.startY;
-      if (!activeDrag.moved) {
-        if (Math.hypot(ox, oy) < 3) return;
-        activeDrag.moved = true;
-        draggingCount += 1;
-        mouseDock.classList.add('dragging');
-      }
-      const tx = (14 * Math.tanh(ox / 60)).toFixed(2);
-      const ty = ((oy < 0 ? 6 : 2) * Math.tanh(oy / 50)).toFixed(2);
-      mouseDock.style.transition = 'none';
-      mouseDock.style.transform = `translate3d(calc(-50% + ${tx}px), ${ty}px, 0) scale(var(--dock-scale, 1))`;
-      const dx = e.clientX - activeDrag.lastX;
-      const dy = e.clientY - activeDrag.lastY;
-      activeDrag.lastX = e.clientX;
-      activeDrag.lastY = e.clientY;
-      input.dragTrackpad(dx, dy);
-    });
-    btn.addEventListener('pointerup', release);
-    btn.addEventListener('pointercancel', release);
-    btn.addEventListener('lostpointercapture', release);
-  }
-
-  const mouseWheel = $('mouseWheel');
-  if (mouseWheel) {
-    let wheelDrag = null;
-    let wheelOffset = 0;
-    const tickWheelHold = (now) => {
-      if (!wheelDrag) return;
-      const dt = Math.min(0.05, Math.max(0, (now - wheelDrag.lastTickAt) / 1000));
-      wheelDrag.lastTickAt = now;
-      const offset = wheelDrag.currentY - wheelDrag.startY;
-      const absOffset = Math.abs(offset);
-      if (absOffset >= 20 && now - wheelDrag.lastMoveAt >= 280 && dt > 0) {
-        const excess = Math.min(48, absOffset - 20);
-        const speed = 110 + excess * 9;
-        const step = Math.sign(offset) * speed * dt;
-        wheelOffset = (wheelOffset + step * 0.45) % 600;
-        mouseWheel.style.setProperty('--wheel-offset', wheelOffset.toFixed(1) + 'px');
-        input.scroll(0, step);
-      }
-      wheelDrag.autoRaf = requestAnimationFrame(tickWheelHold);
-    };
-    const endWheel = (e, triggerTap) => {
-      if (!wheelDrag || (e && wheelDrag.id !== e.pointerId)) return;
-      const wasScrolled = wheelDrag.scrolled;
-      if (wheelDrag.autoRaf) cancelAnimationFrame(wheelDrag.autoRaf);
-      if (e?.pointerId != null && mouseWheel.hasPointerCapture?.(e.pointerId)) {
-        mouseWheel.releasePointerCapture(e.pointerId);
-      }
-      mouseWheel.classList.remove('held', 'scrolling');
-      wheelDrag = null;
-      if (triggerTap && !wasScrolled) {
-        input.mouseButtonDown(1);
-        input.mouseButtonUp(1);
-      }
-    };
-    mouseWheel.addEventListener('pointerdown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      try { mouseWheel.setPointerCapture?.(e.pointerId); } catch {}
-      mouseWheel.classList.add('held');
-      const now = performance.now();
-      wheelDrag = {
-        id: e.pointerId,
-        startY: e.clientY,
-        lastY: e.clientY,
-        currentY: e.clientY,
-        scrolled: false,
-        lastMoveAt: now,
-        lastTickAt: now,
-        autoRaf: 0,
-      };
-    });
-    mouseWheel.addEventListener('pointermove', (e) => {
-      if (!wheelDrag || wheelDrag.id !== e.pointerId) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const dy = e.clientY - wheelDrag.lastY;
-      wheelDrag.currentY = e.clientY;
-      if (!wheelDrag.scrolled) {
-        if (Math.abs(e.clientY - wheelDrag.startY) < 4) return;
-        wheelDrag.scrolled = true;
-        mouseWheel.classList.remove('held');
-        mouseWheel.classList.add('scrolling');
-        wheelDrag.lastTickAt = performance.now();
-        wheelDrag.autoRaf = requestAnimationFrame(tickWheelHold);
-      }
-      if (Math.abs(dy) >= 0.5) {
-        wheelDrag.lastMoveAt = performance.now();
-      }
-      wheelDrag.lastY = e.clientY;
-      wheelOffset = (wheelOffset + dy) % 600;
-      mouseWheel.style.setProperty('--wheel-offset', wheelOffset.toFixed(1) + 'px');
-      input.scroll(0, dy * 2.2);
-    });
-    mouseWheel.addEventListener('pointerup', (e) => endWheel(e, true));
-    mouseWheel.addEventListener('pointercancel', (e) => endWheel(e, false));
-    mouseWheel.addEventListener('lostpointercapture', (e) => endWheel(e, false));
-  }
-
   const unobstructedHeightByWidth = new Map();
   let hadVisibleKeyboard = false;
   let fullViewportHeight = window.visualViewport?.height || window.innerHeight || 0;
@@ -228,17 +60,20 @@ export function installMobileUI({
   let kbOpenWidth = 0;
   let kbBaselineHeight = 0;
 
-  function dismissStaleSoftKeyboard() {
+  function hideKeyBar() {
     hadVisibleKeyboard = false;
+    keyBar.hidden = true;
+    zoom?.setKeyboardInset?.(0);
+    refreshTouchMode();
+  }
+
+  function dismissSoftKeyboard() {
+    hideKeyBar();
     input.closeSoftKeyboard();
-    if (!keyBar.hidden) {
-      keyBar.hidden = true;
-      zoom?.setKeyboardInset?.(0);
-      refreshTouchMode();
-    }
   }
 
   function syncKeyBarPosition() {
+    if (!voiceDraftBar.hidden || draftTogglePointer !== null) return;
     if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo(0, 0);
     const vv = window.visualViewport;
     const currentWidth = window.innerWidth || 0;
@@ -274,13 +109,13 @@ export function installMobileUI({
       const effectiveKbHeight = Math.max(kbOffset, layoutShrink);
       if (effectiveKbHeight >= 80) {
         hadVisibleKeyboard = true;
-      } else if (hadVisibleKeyboard && effectiveKbHeight < 75) {
-        dismissStaleSoftKeyboard();
+      } else if (hadVisibleKeyboard && effectiveKbHeight < 75 && performance.now() >= focusTransferUntil) {
+        dismissSoftKeyboard();
         return;
       }
     }
     const barHeight = keyBar.offsetHeight || 82;
-    const rowHeight = keyBar.firstElementChild?.offsetHeight || 32;
+    const rowHeight = keyBar.querySelector('.keyBarRow')?.offsetHeight || 32;
     const rowMargin = rowHeight + 4;
     const inset = keyBar.hidden ? 0 : kbOffset + barHeight;
     zoom?.setKeyboardInset?.(inset, input.getAnchorClientY?.(), rowMargin);
@@ -298,8 +133,38 @@ export function installMobileUI({
     }
   };
 
+  const preventBlur = (btn) => {
+    btn.addEventListener('pointerdown', (event) => event.preventDefault());
+    btn.addEventListener('mousedown', (event) => event.preventDefault());
+  };
+
+  function syncVoiceDraftPosition() {
+    if (voiceDraftBar.hidden) return;
+    const vv = window.visualViewport;
+    const offset = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
+    voiceDraftBar.style.setProperty('--voice-kb-offset', offset > 0 ? offset + 'px' : 'env(safe-area-inset-bottom, 0px)');
+  }
+
+  function openVoiceDraft() {
+    draftTogglePointer = null;
+    closePanel();
+    if (!keyBar.hidden || input.isSoftKeyboardOpen()) dismissSoftKeyboard();
+    voiceDraftBar.hidden = false;
+    refreshTouchMode();
+    syncVoiceDraftPosition();
+    voiceDraftInput.focus();
+  }
+
+  function closeVoiceDraft(trigger) {
+    voiceDraftBar.hidden = true;
+    voiceDraftInput.blur();
+    zoom?.setKeyboardInset?.(0);
+    refreshTouchMode();
+    restoreStageFocus?.(trigger);
+  }
+
   function buildKeyBar() {
-    keyBar.replaceChildren();
+    for (const row of keyBar.querySelectorAll('.keyBarRow')) row.remove();
     modButtons.clear();
     const platform = getHost()?.platform;
     const isWin = platform === 'windows';
@@ -335,11 +200,6 @@ export function installMobileUI({
             ['MetaLeft', 'KeyV', '⌘V'],
           ];
 
-    const preventBlur = (btn) => {
-      btn.addEventListener('pointerdown', (e) => e.preventDefault());
-      btn.addEventListener('mousedown', (e) => e.preventDefault());
-    };
-
     const addTap = (row, code, label) => {
       const b = el('button', label);
       b.type = 'button';
@@ -373,6 +233,18 @@ export function installMobileUI({
     }
     topRow.append(arrowGroup);
     addTap(topRow, 'Delete', 'Del');
+    const draftToggle = el('button', null, 'draftToggle');
+    draftToggle.type = 'button';
+    draftToggle.dataset.i18nAria = 'voice.open';
+    draftToggle.setAttribute('aria-label', t('voice.open'));
+    draftToggle.setAttribute('aria-controls', 'voiceDraftBar');
+    draftToggle.append(dockVoice.firstElementChild.cloneNode(true));
+    // Safari can blur the soft keyboard before dispatching the mic click.
+    draftToggle.addEventListener('pointerdown', (event) => {
+      if (event.isPrimary && event.button === 0) draftTogglePointer = event.pointerId;
+    });
+    draftToggle.onclick = openVoiceDraft;
+    topRow.append(draftToggle);
 
     /* Row 2: One-shot sticky modifiers (physical keyboard order) + Copy/Paste + pinned Dismiss */
     const botRow = el('div', null, 'keyBarRow');
@@ -390,19 +262,15 @@ export function installMobileUI({
     hideBtn.setAttribute('aria-label', t('keys.hide'));
     preventBlur(hideBtn);
     hideBtn.onclick = () => {
-      hadVisibleKeyboard = false;
-      input.closeSoftKeyboard();
-      keyBar.hidden = true;
-      zoom?.setKeyboardInset?.(0);
-      refreshTouchMode();
+      dismissSoftKeyboard();
       restoreStageFocus?.(hideBtn);
     };
     botRow.append(hideBtn);
     keyBar.append(topRow, botRow);
   }
 
-  softKeyboard.addEventListener('focus', () => {
-    if (!touchViewer) return;
+  function showKeyBar() {
+    if (!touchViewer || !keyBar.hidden || !voiceDraftBar.hidden) return;
     hadVisibleKeyboard = false;
     const currentWidth = window.innerWidth || 0;
     const currentHeight = window.visualViewport?.height || window.innerHeight || 0;
@@ -413,27 +281,109 @@ export function installMobileUI({
     refreshTouchMode();
     syncKeyBarPosition();
     setTimeout(syncKeyBarPosition, 120);
-  });
-  softKeyboard.addEventListener('blur', () => {
-    hadVisibleKeyboard = false;
-    keyBar.hidden = true;
-    zoom?.setKeyboardInset?.(0);
-    refreshTouchMode();
-  });
+  }
 
-  const toggleSoftKeyboard = () => {
-    closePanel();
-    if (input.isSoftKeyboardOpen()) {
-      input.closeSoftKeyboard();
-    } else {
-      input.openSoftKeyboard();
+  function hideUnfocusedKeyBar() {
+    if (keyBar.hidden || draftTogglePointer !== null) return;
+    const active = document.activeElement;
+    if (active !== softKeyboard && !keyBar.contains(active)) hideKeyBar();
+  }
+
+  function onInputBlur(event) {
+    if (event.relatedTarget === softKeyboard || keyBar.contains(event.relatedTarget)) return;
+    setTimeout(hideUnfocusedKeyBar, 0);
+  }
+
+  function finishDraftTogglePress(event) {
+    if (draftTogglePointer !== event.pointerId) return;
+    setTimeout(() => {
+      if (draftTogglePointer !== event.pointerId) return;
+      draftTogglePointer = null;
+      hideUnfocusedKeyBar();
+      if (!keyBar.hidden) syncKeyBarPosition();
+    }, 0);
+  }
+
+  function onInputFocus() {
+    if (!keyBar.hidden) {
+      focusTransferUntil = performance.now() + 250;
+      setTimeout(syncKeyBarPosition, 260);
     }
+    showKeyBar();
+  }
+  softKeyboard.addEventListener('focus', onInputFocus);
+  softKeyboard.addEventListener('blur', onInputBlur);
+  keyBar.addEventListener('focusout', onInputBlur);
+
+  dockKeyboard.onclick = () => {
+    closePanel();
+    input.openSoftKeyboard();
   };
-  if (dockKeyboard) {
-    dockKeyboard.onclick = (e) => {
-      e.stopPropagation();
-      toggleSoftKeyboard();
+
+  if (touchViewer) {
+    dockVoice.addEventListener('click', openVoiceDraft);
+    if (dockBackspace) {
+      let repeatTimer = null;
+      let handledByPointer = false;
+      const stopBackspaceRepeat = () => {
+        if (repeatTimer) {
+          clearTimeout(repeatTimer);
+          repeatTimer = null;
+        }
+      };
+      const scheduleBackspaceRepeat = (delay) => {
+        repeatTimer = setTimeout(() => {
+          repeatTimer = null;
+          input.keyTap('Backspace');
+          scheduleBackspaceRepeat(65);
+        }, delay);
+        repeatTimer?.unref?.();
+      };
+      dockBackspace.addEventListener('pointerdown', (event) => {
+        if (event.button && event.button !== 0) return;
+        event.preventDefault();
+        handledByPointer = true;
+        stopBackspaceRepeat();
+        input.keyTap('Backspace');
+        scheduleBackspaceRepeat(380);
+      });
+      dockBackspace.addEventListener('pointerup', stopBackspaceRepeat);
+      dockBackspace.addEventListener('pointercancel', stopBackspaceRepeat);
+      dockBackspace.addEventListener('pointerleave', stopBackspaceRepeat);
+      dockBackspace.addEventListener('mousedown', (event) => event.preventDefault());
+      dockBackspace.addEventListener('click', () => {
+        if (handledByPointer) {
+          handledByPointer = false;
+          return;
+        }
+        input.keyTap('Backspace');
+      });
+      window.addEventListener('blur', stopBackspaceRepeat);
+    }
+    window.addEventListener('pointerup', finishDraftTogglePress);
+    window.addEventListener('pointercancel', finishDraftTogglePress);
+    window.visualViewport?.addEventListener('resize', syncVoiceDraftPosition);
+    window.visualViewport?.addEventListener('scroll', syncVoiceDraftPosition);
+
+    const clearButton = $('voiceDraftClear');
+    preventBlur(clearButton);
+    clearButton.onclick = () => {
+      voiceDraftInput.value = '';
+      voiceDraftInput.focus();
     };
+
+    for (const [id, enter] of [['voiceDraftSend', false], ['voiceDraftSendEnter', true]]) {
+      const button = $(id);
+      preventBlur(button);
+      button.onclick = () => {
+        if (voiceDraftInput.value || enter) input.sendText(voiceDraftInput.value, { enter });
+        voiceDraftInput.value = '';
+        closeVoiceDraft(button);
+      };
+    }
+
+    const closeButton = $('voiceDraftClose');
+    closeButton.onclick = () => closeVoiceDraft(closeButton);
   }
 
   return { refreshTouchMode };

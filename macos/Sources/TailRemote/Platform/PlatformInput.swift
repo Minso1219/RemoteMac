@@ -79,6 +79,11 @@ enum BinaryInputFrame: Equatable {
 
 @MainActor
 final class PlatformInputSession: NSObject {
+    private enum TextSegment {
+        case unicode([UInt16])
+        case key(CGKeyCode)
+    }
+
     private let sessionID = UUID().uuidString
     private let keyEventSource: CGEventSource? = CGEventSource(stateID: .hidSystemState)
     private var display: CGDirectDisplayID
@@ -95,20 +100,25 @@ final class PlatformInputSession: NSObject {
     private var lastClickPoint: CGPoint = .zero
     private var lastClickCount: Int64 = 1
     private let postEvent: (CGEvent) -> Void
+    private let textChunkDelayNs: UInt64
+    private var queuedText: ArraySlice<TextSegment> = []
+    private var textTask: Task<Void, Never>?
 
-    init(display: CGDirectDisplayID) {
+    init(display: CGDirectDisplayID, textChunkDelayNs: UInt64 = 5_000_000) {
         self.display = display
         bounds = CGDisplayBounds(display)
         postEvent = { $0.post(tap: .cghidEventTap) }
+        self.textChunkDelayNs = textChunkDelayNs
         super.init()
         NotificationCenter.default.addObserver(self, selector: #selector(updateBounds),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
     }
 
-    init(bounds: CGRect, postEvent: @escaping (CGEvent) -> Void) {
+    init(bounds: CGRect, textChunkDelayNs: UInt64 = 5_000_000, postEvent: @escaping (CGEvent) -> Void) {
         self.display = kCGNullDirectDisplay
         self.bounds = bounds
         self.postEvent = postEvent
+        self.textChunkDelayNs = textChunkDelayNs
         super.init()
     }
 
@@ -117,13 +127,17 @@ final class PlatformInputSession: NSObject {
     }
 
     func setDisplay(_ newDisplay: CGDirectDisplayID) {
-        guard newDisplay != display else { return }
+        guard newDisplay != display else {
+            cancelQueuedText()
+            return
+        }
         releaseHeld()
         display = newDisplay
         bounds = CGDisplayBounds(newDisplay)
     }
 
     func releaseHeld() {
+        cancelQueuedText()
         if let pinchLocation { postMagnify(at: pinchLocation, phase: 4, amount: 0) }
         pinchLocation = nil
         for key in keysDown {
@@ -277,17 +291,95 @@ final class PlatformInputSession: NSObject {
 
         case "text":
             guard let text = message["text"] as? String else { return }
-            for character in text {
-                let units = Array(String(character).utf16)
-                for down in [true, false] {
-                    guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else { return }
-                    event.flags = []
-                    event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                    event.post(tap: .cghidEventTap)
-                }
-            }
+            enqueueText(text)
         default:
             return
+        }
+    }
+
+    private static func textSegments(_ text: String) -> [TextSegment] {
+        let maxUnits = 16
+        var segments: [TextSegment] = []
+        var units: [UInt16] = []
+
+        func flushUnicode() {
+            guard !units.isEmpty else { return }
+            segments.append(.unicode(units))
+            units = []
+        }
+
+        for character in text {
+            switch character {
+            case "\r\n", "\r", "\n":
+                // Swift treats CRLF as one Character, so each line ending emits one Return.
+                flushUnicode()
+                segments.append(.key(CGKeyCode(kVK_Return)))
+            case "\t":
+                flushUnicode()
+                segments.append(.key(CGKeyCode(kVK_Tab)))
+            default:
+                let characterUnits = character.utf16
+                if units.count + characterUnits.count > maxUnits { flushUnicode() }
+                if characterUnits.count <= maxUnits {
+                    units.append(contentsOf: characterUnits)
+                } else {
+                    // Split an oversized grapheme only between Unicode scalars.
+                    for scalar in character.unicodeScalars {
+                        let scalarUnits = scalar.utf16
+                        if units.count + scalarUnits.count > maxUnits { flushUnicode() }
+                        units.append(contentsOf: scalarUnits)
+                    }
+                    flushUnicode()
+                }
+            }
+        }
+        flushUnicode()
+        return segments
+    }
+
+    private func enqueueText(_ text: String) {
+        let segments = Self.textSegments(text)
+        guard let first = segments.first else { return }
+        if textTask == nil, segments.count == 1 {
+            postTextSegment(first)
+            return
+        }
+
+        queuedText.append(contentsOf: segments)
+        guard textTask == nil else { return }
+        textTask = Task { [weak self, textChunkDelayNs] in
+            while !Task.isCancelled, let self, let segment = self.queuedText.popFirst() {
+                self.postTextSegment(segment)
+                guard !Task.isCancelled else { return }
+                if self.queuedText.isEmpty {
+                    self.queuedText = []
+                    self.textTask = nil
+                    return
+                }
+                try? await Task.sleep(nanoseconds: textChunkDelayNs)
+            }
+        }
+    }
+
+    private func cancelQueuedText() {
+        textTask?.cancel()
+        textTask = nil
+        queuedText = []
+    }
+
+    private func postTextSegment(_ segment: TextSegment) {
+        let key: CGKeyCode
+        switch segment {
+        case .unicode: key = 0
+        case .key(let keyCode): key = keyCode
+        }
+        for down in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: keyEventSource, virtualKey: key, keyDown: down) else { return }
+            event.flags = []
+            if case .unicode(let units) = segment {
+                event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            }
+            postEvent(event)
         }
     }
 

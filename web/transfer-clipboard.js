@@ -62,6 +62,8 @@ export function installClipboard({
   let pendingClipboardWrite = null;
   let lastSessionKey = null;
   let clipboardToastActive = false;
+  let remoteCopyActionUntil = 0;
+  let lastRemoteToastSig = null;
   let pasteHintShown = false;
 
   function clearActiveClipboardToast(restoreFocus = false) {
@@ -169,6 +171,8 @@ export function installClipboard({
     pendingRemoteAfterPostSessionKey = null;
     clipboardGetDirty = false;
     pasteHintShown = false;
+    remoteCopyActionUntil = 0;
+    lastRemoteToastSig = null;
     clearActiveClipboardToast();
     try { clipboardGetAbort?.abort(); } catch {}
     try { clipboardPostAbort?.abort(); } catch {}
@@ -538,7 +542,9 @@ export function installClipboard({
       });
     };
     const showCopyToast = () => {
-      if (!text) return;
+      if (!text || !remoteCopyActionUntil || performance.now() > remoteCopyActionUntil || sig === lastRemoteToastSig) return;
+      remoteCopyActionUntil = 0;
+      lastRemoteToastSig = sig;
       clipboardToastActive = true;
       showTransferToast(label, {
         actionLabel: t('transfer.copy'),
@@ -576,6 +582,8 @@ export function installClipboard({
     try {
       await navigator.clipboard.writeText(text);
       if (activeSessionKey() === cur && version === remoteClipboardVersion) {
+        remoteCopyActionUntil = 0;
+        lastRemoteToastSig = sig;
         markCopied();
         if (fromUserGesture) {
           clipboardToastActive = false;
@@ -718,6 +726,7 @@ export function installClipboard({
 
   function noteRemoteClipboardAction() {
     if (!activeSessionKey()) return;
+    remoteCopyActionUntil = performance.now() + 3000;
     cancelPendingClipboardWrite();
     clearActiveClipboardToast(true);
     pendingRemoteAfterPost = false;

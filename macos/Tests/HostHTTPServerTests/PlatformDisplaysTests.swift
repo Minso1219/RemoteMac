@@ -86,6 +86,41 @@ final class PlatformDisplaysTests: XCTestCase {
     }
 
     @MainActor
+    func testMirroredVirtualDisplayKeepsLayoutWhenMatchingAndIsRemovedOnRestore() async throws {
+        let (displays, fake, settingsURL, dir) = try makeTempDisplays()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try await displays.setVirtual(width: 1920, height: 1080, hiDPI: true, mirror: true)
+        let id = try XCTUnwrap(displays.resolve("virtual"))
+        try await displays.match(id, width: 1440, height: 900, hiDPI: true)
+        XCTAssertEqual(displays.row(id)?["mirrored"] as? Bool, true)
+
+        try await displays.match(id, width: 1440, height: 900, hiDPI: true, mirror: false)
+        XCTAssertEqual(displays.row(id)?["mirrored"] as? Bool, false)
+        try await displays.match(id, width: 1440, height: 900, hiDPI: true, mirror: true)
+        XCTAssertEqual(displays.row(id)?["mirrored"] as? Bool, true)
+        XCTAssertEqual(fake.appliedSpecs.count, 4)
+
+        await displays.restoreMatchedModes()
+        XCTAssertNil(displays.resolve("virtual"))
+        XCTAssertNil(SettingsStore.readDictionary(from: settingsURL)["virtualDisplay"])
+    }
+
+    @MainActor
+    func testRestoreVirtualSkipsSavedMirrorLayout() async throws {
+        let (displays, _, settingsURL, dir) = try makeTempDisplays()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try await displays.setVirtual(width: 1920, height: 1080, hiDPI: false, mirror: true)
+
+        let restarted = PlatformDisplays(settingsURL: settingsURL)
+        let fake = FakeVirtualDisplay()
+        fake.attach(to: restarted)
+        try await restarted.restoreVirtual()
+        XCTAssertTrue(fake.appliedSpecs.isEmpty)
+        XCTAssertNil(SettingsStore.readDictionary(from: settingsURL)["virtualDisplay"])
+    }
+
+    @MainActor
     func testRestoreMatchedModesRestoresVirtualDisplayAndPreservesBaseline() async throws {
         let (displays, fake, settingsURL, dir) = try makeTempDisplays()
         defer { try? FileManager.default.removeItem(at: dir) }

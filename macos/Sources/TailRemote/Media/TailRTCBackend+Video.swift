@@ -148,7 +148,7 @@ extension TailRTCSession {
         )
         if !lowLatency {
             let windowSec = 0.5
-            let burstMultiplier = isSettle ? 2.0 : 1.50
+            let burstMultiplier = isSettle ? 2.5 : 2.0
             let bytesLimit = max(30_000, Int(Double(clamped) / 8.0 * burstMultiplier * windowSec))
             let dataRateLimits: [NSNumber] = [NSNumber(value: bytesLimit), NSNumber(value: windowSec)]
             _ = VTSessionSetProperty(
@@ -288,11 +288,13 @@ extension TailRTCSession {
 
         let maxDelayCount = (isHEVC && is4K) ? 1 : 0
         var optionalProps: [(CFString, CFTypeRef)] = [
-            (kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: maxDelayCount)),
-            (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue)
+            (kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: maxDelayCount))
         ]
+        if !isHEVC || is4K {
+            optionalProps.append((kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue))
+        }
         if #available(macOS 12.0, *) {
-            optionalProps.append((kVTCompressionPropertyKey_MaxAllowedFrameQP, NSNumber(value: 51)))
+            optionalProps.append((kVTCompressionPropertyKey_MaxAllowedFrameQP, NSNumber(value: isHEVC ? 38 : 51)))
         }
         for (key, value) in optionalProps {
             _ = VTSessionSetProperty(created, key: key, value: value)

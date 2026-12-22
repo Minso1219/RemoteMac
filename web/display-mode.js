@@ -109,12 +109,34 @@ export function resolveOfferMaxSize(touchViewer, display = null, dataSaver = fal
     : null;
 }
 
+export function groupDisplayModes(modes) {
+  const standard = new Map();
+  const hiDPI = new Map();
+  if (Array.isArray(modes)) {
+    for (const mode of modes) {
+      if (!Array.isArray(mode) || mode.length < 3) continue;
+      const [width, height, scale] = mode;
+      if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 ||
+          !Number.isFinite(scale) || scale <= 0) continue;
+      const isHiDPI = scale >= 2;
+      const group = isHiDPI ? hiDPI : standard;
+      group.set(size(width, height), { width, height, hiDPI: isHiDPI });
+    }
+  }
+  const sorted = (group) =>
+    [...group.values()].sort((a, b) => b.width - a.width || b.height - a.height);
+  return { standard: sorted(standard), hiDPI: sorted(hiDPI) };
+}
+
 export function displayModeControls(content, id, onChange, initialHost) {
   const box = document.getElementById('displayMode').content.firstElementChild.cloneNode(true);
   applyDomI18n(box);
   content.append(box);
   const scaleButtons = Array.from(box.querySelectorAll('[data-scale]'));
+  const virtualLayout = box.querySelector('[data-virtual-layout]');
+  const layoutButtons = virtualLayout.querySelectorAll('[data-mirror]');
   const note = box.querySelector('[data-scale-note]');
+  const resolutionList = box.querySelector('[data-resolutions]');
   const match = box.querySelector('[data-match]');
   const restore = box.querySelector('[data-restore]');
   const modeActions = box.querySelector('.modeActions');
@@ -126,8 +148,10 @@ export function displayModeControls(content, id, onChange, initialHost) {
   let busy = false;
   let display = initialHost?.displays?.find((item) => item.id === id);
   let hasVirtual = Boolean(initialHost?.displays?.some((item) => item.isVirtual));
+  let canCreateVirtual = initialHost?.virtualDisplays !== false;
   let customScale;
   let fallbackVirtual = false;
+  let renderedDisplay;
   const hostScale = () => (display && display.pixelWidth / display.width >= 1.5 ? '2' : '1');
   const matchScale = () => customScale ?? (window.devicePixelRatio >= 1.5 ? '2' : '1');
   const target = (hiDPI = matchScale() === '2', isVirtual = Boolean(display?.isVirtual)) =>
@@ -135,7 +159,8 @@ export function displayModeControls(content, id, onChange, initialHost) {
   const supportsMode = (w, h, hiDPI) =>
     display.isVirtual ||
     !Array.isArray(display.modes) ||
-    display.modes.some(([mw, mh, ms]) => mw === w && mh === h && ms === (hiDPI ? 2 : 1));
+    display.modes.some((mode) => Array.isArray(mode) && mode.length >= 3 &&
+      mode[0] === w && mode[1] === h && (mode[2] >= 2) === hiDPI);
   const syncScaleButtons = () => {
     const activeScale = display ? hostScale() : matchScale();
     const checkScale = Boolean(display && !display.isVirtual && Array.isArray(display.modes));
@@ -148,15 +173,61 @@ export function displayModeControls(content, id, onChange, initialHost) {
     }
   };
 
+  function renderResolutions() {
+    if (display === renderedDisplay) return;
+    renderedDisplay = display;
+    const { standard, hiDPI } = groupDisplayModes(display.modes);
+    const groups = [];
+    for (const [label, modes] of [[t('mode.standard'), standard], [t('mode.hiDPI'), hiDPI]]) {
+      if (!modes.length) continue;
+      const group = document.createElement('div');
+      group.setAttribute('role', 'group');
+      group.setAttribute('aria-label', label);
+      const heading = document.createElement('div');
+      heading.className = 'resolutionHeading';
+      heading.textContent = label;
+      group.append(heading);
+      for (const mode of modes) {
+        const selected = mode.width === display.width && mode.height === display.height &&
+          mode.hiDPI === (hostScale() === '2');
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'resolutionRow';
+        row.setAttribute('aria-pressed', String(selected));
+        row.textContent = size(mode.width, mode.height);
+        if (mode.hiDPI) {
+          const badge = document.createElement('span');
+          badge.className = 'resolutionBadge';
+          badge.textContent = label;
+          row.append(badge);
+        }
+        row.onclick = () => {
+          if (!selected) apply('resolution', mode);
+        };
+        group.append(row);
+      }
+      groups.push(group);
+    }
+    const scrollTop = resolutionList.scrollTop;
+    resolutionList.replaceChildren(...groups);
+    resolutionList.hidden = !groups.length;
+    resolutionList.scrollTop = scrollTop;
+  }
+
   function render() {
     const dpr = window.devicePixelRatio;
     const { width, height, hiDPI } = target();
     note.hidden = dpr === 1 || dpr === 2;
     syncScaleButtons();
+    virtualLayout.hidden = !display?.isVirtual;
+    for (const button of layoutButtons) {
+      button.setAttribute('aria-pressed', String((button.dataset.mirror === 'true') === Boolean(display?.mirrored)));
+    }
     if (!display) return;
     const noPhysicalModes = !display.isVirtual && Array.isArray(display.modes) && display.modes.length === 0;
     box.hidden = noPhysicalModes;
     if (noPhysicalModes) return;
+    renderResolutions();
     const matched =
       display.width === width &&
       display.height === height &&
@@ -165,7 +236,7 @@ export function displayModeControls(content, id, onChange, initialHost) {
     const canMatch = supportsMode(width, height, hiDPI);
     if (!display.isVirtual && !canMatch) {
       match.hidden = true;
-      virtual.hidden = true;
+      virtual.hidden = !canCreateVirtual;
     } else {
       match.hidden = false;
       match.disabled = matched;
@@ -193,6 +264,7 @@ export function displayModeControls(content, id, onChange, initialHost) {
       if (!active() || busy || version !== getDisplayModeVersion()) return;
       display = host.displays.find((item) => item.id === id);
       hasVirtual = host.displays.some((item) => item.isVirtual);
+      canCreateVirtual = host.virtualDisplays !== false;
       if (!display) throw new Error(t('conn.displayGone'));
       onChange(display, false);
       render();
@@ -202,7 +274,7 @@ export function displayModeControls(content, id, onChange, initialHost) {
       report(error.message);
     }
   }
-  async function apply(action, nextScale) {
+  async function apply(action, value) {
     if (!active() || busy) return;
     bumpDisplayModeVersion();
     busy = box.disabled = true;
@@ -212,21 +284,23 @@ export function displayModeControls(content, id, onChange, initialHost) {
     try {
       if (action === 'virtual') {
         const route = hasVirtual ? '/api/displays/virtual/mode' : '/api/displays';
-        const next = await api(route, 'POST', target(matchScale() === '2', true));
+        const next = await api(route, 'POST', { ...target(matchScale() === '2', true), mirror: true });
         if (!active()) return;
         location.assign('/display/' + encodeURIComponent(next.id));
         return;
       }
-      const body =
-        action === 'restore'
-          ? { restore: true }
-          : action === 'scale'
-            ? { width: display.width, height: display.height, hiDPI: nextScale === '2' }
-            : target();
-      display = await api(path, 'POST', body);
+      let body = target();
+      if (action === 'restore') body = { restore: true };
+      if (action === 'scale') body = { width: display.width, height: display.height, hiDPI: value === '2' };
+      if (action === 'resolution') body = value;
+      if (action === 'layout') {
+        body = { width: display.width, height: display.height, hiDPI: hostScale() === '2', mirror: value };
+      }
+      const updated = await api(path, 'POST', body);
+      display = { ...updated, modes: updated.modes ?? display.modes };
       bumpDisplayModeVersion();
       if (active()) {
-        if (action === 'scale') customScale = nextScale;
+        if (action === 'scale') customScale = value;
         if (action === 'restore') customScale = undefined;
         render();
       }
@@ -248,6 +322,12 @@ export function displayModeControls(content, id, onChange, initialHost) {
   match.onclick = () => apply('match');
   restore.onclick = () => apply('restore');
   virtual.onclick = () => apply('virtual');
+  for (const button of layoutButtons) {
+    button.onclick = () => {
+      const mirror = button.dataset.mirror === 'true';
+      if (display?.isVirtual && mirror !== Boolean(display.mirrored)) return apply('layout', mirror);
+    };
+  }
   for (const button of scaleButtons) {
     button.onclick = () => {
       const next = button.dataset.scale;

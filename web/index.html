@@ -5,6 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta name="color-scheme" content="dark" />
     <meta name="theme-color" content="#09090b" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
     <title>TailRemote</title>
     <link rel="manifest" href="/viewer.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
@@ -104,27 +106,26 @@
           <span id="dropCursorLabel" class="dropCursorLabel"></span>
         </div>
       </div>
-      <div id="mouseDock" class="touch-only" role="group" aria-label="Mouse controls" data-i18n-aria="mouse.controls" hidden>
-        <button type="button" class="mouseKey mouseLeft" data-mouse-btn="0" aria-label="Left click or hold to drag" data-i18n-aria="mouse.left.aria">
-          <svg class="mouseKeyArt" viewBox="0 0 62 70" width="62" height="70" aria-hidden="true">
-            <path class="keyShape" d="M.5 56A80.5 55.5 0 0 1 40.99 7.84A15 15 0 0 1 61.5 21.79V60.5A9 9 0 0 1 52.5 69.5H14A13.5 13.5 0 0 1 .5 56Z" />
+      <div id="dockActions" class="touch-only" hidden>
+        <button id="dockKeyboard" type="button" aria-label="Keyboard" data-i18n-aria="toolbar.keys">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="1.5" y="3.5" width="13" height="9" rx="1.5" />
+            <path d="M4.25 6.5h.5M7 6.5h.5M9.75 6.5h.5M11.75 6.5h.5M5 9.5h6" />
           </svg>
         </button>
-        <div id="mouseWheel" class="mouseWheel" role="slider" tabindex="0" aria-label="Scroll wheel and middle click" data-i18n-aria="mouse.mid.aria" aria-orientation="vertical">
-          <span class="wheelRidges" aria-hidden="true"></span>
-        </div>
-        <button type="button" class="mouseKey mouseRight" data-mouse-btn="2" aria-label="Right click or hold to drag" data-i18n-aria="mouse.right.aria">
-          <svg class="mouseKeyArt" viewBox="0 0 62 70" width="62" height="70" aria-hidden="true">
-            <path class="keyShape" d="M.5 56A80.5 55.5 0 0 1 40.99 7.84A15 15 0 0 1 61.5 21.79V60.5A9 9 0 0 1 52.5 69.5H14A13.5 13.5 0 0 1 .5 56Z" />
+        <button id="dockVoice" type="button" aria-label="Voice &amp; text input" data-i18n-aria="voice.open" aria-controls="voiceDraftBar">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="6" y="1.5" width="4" height="8" rx="2" />
+            <path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5M6 14.5h4" />
+          </svg>
+        </button>
+        <button id="dockBackspace" type="button" aria-label="Backspace" data-i18n-aria="keys.backspace">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5.5 3.5h8a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-8l-4-4.5 4-4.5z" />
+            <path d="M8.25 6.25l3.5 3.5M11.75 6.25l-3.5 3.5" />
           </svg>
         </button>
       </div>
-      <button id="dockKeyboard" class="touch-only" type="button" aria-label="Keyboard" data-i18n-aria="toolbar.keys" hidden>
-        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="1.5" y="3.5" width="13" height="9" rx="1.5" />
-          <path d="M4.25 6.5h.5M7 6.5h.5M9.75 6.5h.5M11.75 6.5h.5M5 9.5h6" />
-        </svg>
-      </button>
       <div id="keyBar" class="touch-only" role="toolbar" aria-label="Special keys" data-i18n-aria="keys.special" hidden></div>
       <div id="connection" role="status">
         <div class="connectionCard">
@@ -173,6 +174,7 @@
             <path d="M8 8.75v4.5" />
           </svg>
         </button>
+        <span class="divider" aria-hidden="true"></span>
         <button id="displayButton" aria-haspopup="dialog" aria-expanded="false">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="1.75" y="2.5" width="12.5" height="8.5" rx="1.5" />
@@ -197,7 +199,7 @@
             <circle cx="10.75" cy="4.5" r="1.5" />
             <circle cx="5.25" cy="11.5" r="1.5" />
           </svg>
-          <span class="btnLabel" data-i18n="toolbar.stream">Stream</span>
+          <span class="btnLabel" data-i18n="toolbar.stream">Quality</span>
         </button>
         <button id="sound" aria-pressed="true">
           <svg class="icon icon-off" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -210,12 +212,12 @@
           </svg>
           <span class="btnLabel" data-i18n="toolbar.sound">Sound</span>
         </button>
-        <button id="mouseButton" class="touch-only" aria-pressed="false" aria-label="Toggle mouse buttons" data-i18n-aria="toolbar.mouseAria">
+        <button id="mouseButton" class="touch-only" aria-pressed="false" aria-label="Toggle trackpad mode" data-i18n-aria="toolbar.mouseAria">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="4" y="2" width="8" height="12" rx="4" />
-            <path d="M8 2v4.25" />
+            <rect x="1.5" y="3" width="13" height="10" rx="2" />
+            <path d="M5.5 10.5h5" />
           </svg>
-          <span class="btnLabel" data-i18n="toolbar.mouse">Mouse</span>
+          <span class="btnLabel" data-i18n="toolbar.mouse">Trackpad</span>
         </button>
         <button id="updateButton" class="iconOnly" hidden aria-haspopup="dialog" aria-expanded="false" aria-label="Update host" data-i18n-aria="update.buttonAria" title="Update host" data-i18n-title="update.buttonAria">
           <svg class="icon update-idle" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -228,6 +230,11 @@
           </svg>
         </button>
         <span class="divider" aria-hidden="true"></span>
+        <button id="hudButton" type="button" class="iconOnly" aria-pressed="false" aria-label="Stats HUD" data-i18n-aria="toolbar.hud" title="Stats HUD" data-i18n-title="toolbar.hud">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12a6 6 0 1 1 10 0H3Zm5-2 2.5-3M4.5 8h.1m3.4-3h.1m3.4 3h.1" />
+          </svg>
+        </button>
         <button id="full" aria-label="Toggle full screen" data-i18n-aria="toolbar.fullscreenAria">
           <svg class="icon icon-enter" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M2.5 5.75V2.5h3.25M10.25 2.5h3.25v3.25M13.5 10.25v3.25h-3.25M5.75 13.5H2.5v-3.25" />
@@ -236,6 +243,16 @@
             <path d="M5.75 2.5v3.25H2.5M10.25 2.5v3.25h3.25M13.5 10.25h-3.25v3.25M2.5 10.25h3.25v3.25" />
           </svg>
           <span class="btnLabel" data-i18n="toolbar.fullscreen">Full screen</span>
+        </button>
+        <button id="reconnectButton" type="button" class="iconOnly" aria-label="Reconnect" data-i18n-aria="toolbar.reconnect" title="Reconnect" data-i18n-title="toolbar.reconnect">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13 6a5.25 5.25 0 1 0 .25 3.5M13 2.75V6h-3.25" />
+          </svg>
+        </button>
+        <button id="collapseButton" type="button" class="iconOnly" aria-label="Collapse controls" data-i18n-aria="toolbar.collapse" title="Collapse controls" data-i18n-title="toolbar.collapse">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m3.75 10 4.25-4.25L12.25 10" />
+          </svg>
         </button>
       </nav>
       <button id="revealBar" aria-label="Show controls" title="Show controls" data-i18n-aria="toolbar.showControls" data-i18n-title="toolbar.showControls"></button>
@@ -260,15 +277,32 @@
               </div>
             </div>
             <p data-scale-note class="sub" hidden data-i18n="mode.retinaNote">macOS uses 1× or 2× scaling.</p>
+            <div class="field" data-virtual-layout hidden>
+              <span data-i18n="mode.virtualLayout">Desktop</span>
+              <div class="segmented" role="group" aria-label="Desktop" data-i18n-aria="mode.virtualLayout">
+                <button type="button" data-mirror="true" aria-pressed="false" data-i18n="mode.mirror">Single (Mirror)</button>
+                <button type="button" data-mirror="false" aria-pressed="false" data-i18n="mode.extend">Dual (Extend)</button>
+              </div>
+            </div>
             <div class="modeActions">
               <button type="button" class="matchAction" data-match disabled data-i18n="mode.match">Match my screen</button>
               <button type="button" data-restore hidden data-i18n="mode.restore">Restore</button>
             </div>
+            <div class="resolutionList" data-resolutions hidden role="group" aria-label="Host resolution" data-i18n-aria="mode.hostResolution"></div>
             <p data-message class="sub" role="status" hidden></p>
             <button type="button" data-virtual hidden data-i18n="mode.useVirtual">Use a virtual display</button>
           </fieldset>
         </template>
       </dialog>
     </main>
+    <div id="voiceDraftBar" hidden>
+      <textarea id="voiceDraftInput" rows="3" placeholder="Type or use keyboard voice input…" data-i18n-placeholder="voice.placeholder" aria-label="Voice &amp; text input" data-i18n-aria="voice.draft"></textarea>
+      <div class="voiceDraftActions">
+        <button id="voiceDraftClear" type="button" data-i18n="voice.clear">Clear</button>
+        <button id="voiceDraftSend" type="button" data-i18n="voice.send">Send</button>
+        <button id="voiceDraftSendEnter" type="button" data-i18n="voice.sendEnter">Send ↵</button>
+        <button id="voiceDraftClose" type="button" aria-label="Close input" data-i18n-aria="voice.close">×</button>
+      </div>
+    </div>
   </body>
 </html>

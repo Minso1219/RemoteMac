@@ -221,6 +221,7 @@ export function createZoom(stage, video) {
     get keyboardInset() {
       return keyboardInset;
     },
+    measure,
     zoomAt,
     setKeyboardInset,
     panBy(dx, dy) {

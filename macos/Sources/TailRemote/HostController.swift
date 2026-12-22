@@ -587,6 +587,9 @@ final class HostController {
         await waitForCancelledDisplayRestore()
         do {
             try await body()
+            if hadPendingRestore && displays.isVirtualMirrored && media.sessionCount == 0 && restoreTask == nil {
+                scheduleDisplayRestore()
+            }
         } catch {
             if hadPendingRestore && media.sessionCount == 0 && restoreTask == nil { scheduleDisplayRestore() }
             throw error
@@ -602,8 +605,9 @@ final class HostController {
             throw PlatformError("Supply width, height and hiDPI.", status: 400)
         }
         _ = try PlatformDisplays.validatedVirtualLogicalSize(width: width, height: height, hiDPI: hiDPI)
+        let mirror = try JSONObject.optBool(v, "mirror") ?? false
         try await runDisplayMutation {
-            try await displays.setVirtual(width: width, height: height, hiDPI: hiDPI)
+            try await displays.setVirtual(width: width, height: height, hiDPI: hiDPI, mirror: mirror)
         }
         displayError = nil
         guard let id = displays.resolve("virtual"), let row = displays.row(id) else {
@@ -631,6 +635,7 @@ final class HostController {
             throw PlatformError("This display is unavailable.", status: 404)
         }
         let mode = try JSONObject.decode(req.body)
+        let mirror = try JSONObject.optBool(mode, "mirror")
         let isRestore = try JSONObject.optBool(mode, "restore") == true
         let target: (width: Int, height: Int, hiDPI: Bool)?
         if isRestore {
@@ -650,7 +655,7 @@ final class HostController {
         }
         try await runDisplayMutation {
             if let target {
-                try await displays.match(id, width: target.width, height: target.height, hiDPI: target.hiDPI)
+                try await displays.match(id, width: target.width, height: target.height, hiDPI: target.hiDPI, mirror: mirror)
             } else {
                 try await displays.restoreMode(id)
             }

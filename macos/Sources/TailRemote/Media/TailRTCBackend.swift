@@ -108,7 +108,7 @@ final class TailRTCSession {
         var keyFrameDropCount: Int = 0
         var cachedRttMs: Double = 0
         var targetBitrateBps: Int = 4_000_000
-        var maxBitrateCapBps: Int = 25_000_000
+        var maxBitrateCapBps: Int = 40_000_000
         var fixedBenchmarkBitrateBps: Int?
         var pendingBitrateBps: Int?
         var pendingInboundDCBytes: Int = 0
@@ -223,7 +223,7 @@ final class TailRTCSession {
                 session.handleDataChannelMessageFromC(payload)
             }
         }
-        cfg.max_bitrate_bps = 25_000_000
+        cfg.max_bitrate_bps = 40_000_000
         cfg.min_bitrate_bps = 300_000
         cfg.mtu = 1200
 
@@ -464,7 +464,7 @@ final class TailRTCSession {
             throw MediaError("No host IP available for TailRTC negotiation.")
         }
 
-        let capMbps = min(max(options.maxBitrateMbps ?? 25, 1), 50)
+        let capMbps = min(max(options.maxBitrateMbps ?? 40, 1), 50)
         let capBps = capMbps * 1_000_000
         let fixedBps = options.fixedBenchmarkBitrateBps
         let initialBitrateBps = fixedBps ?? min(capBps, 4_000_000)
@@ -592,7 +592,7 @@ final class TailRTCSession {
         }
         let (shouldUpdateLimits, newCapBps): (Bool, Int) = stateLock.withLock { state in
             guard updateBitrate else { return (false, 0) }
-            let capMbps = min(max(maxBitrateMbps ?? 25, 1), 50)
+            let capMbps = min(max(maxBitrateMbps ?? 40, 1), 50)
             let capBps = capMbps * 1_000_000
             state.maxBitrateCapBps = capBps
             let currentEffectiveBps = state.pendingBitrateBps ?? state.targetBitrateBps
