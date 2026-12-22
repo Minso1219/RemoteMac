@@ -548,12 +548,6 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         try await stream.updateConfiguration(config)
     }
 
-    func pushCapturedFrame(_ image: CVPixelBuffer, timestampNs: Int64, forceKeyFrame: Bool = false) {
-        queue.async {
-            self.handleCapturedFrameLocked(image, timestampNs: timestampNs, forceKeyFrame: forceKeyFrame)
-        }
-    }
-
     private func handleCapturedFrameLocked(_ image: CVPixelBuffer, timestampNs: Int64, forceKeyFrame: Bool) {
         let deltaNs = lastContentFrameNs > 0 ? (timestampNs - lastContentFrameNs) : 0
         let isMotion = lastContentFrameNs > 0 && deltaNs <= 300_000_000

@@ -302,10 +302,6 @@ final class NativeRTCClient: NSObject, RTCPeerConnectionDelegate, RTCDataChannel
         startStatsPolling()
     }
 
-    var isInputChannelOpen: Bool {
-        inputChannel?.readyState == .open
-    }
-
     @discardableResult
     func sendInput(_ data: Data) -> Bool {
         guard let dc = inputChannel, dc.readyState == .open else { return false }

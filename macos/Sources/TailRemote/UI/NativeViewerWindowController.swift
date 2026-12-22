@@ -231,9 +231,6 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
     private let containerView = NSView()
     private let canvasView = RemoteVideoCanvasView()
-    private var canvasTopConstraint: NSLayoutConstraint?
-    private var revealHandleTopConstraint: NSLayoutConstraint?
-    private var floatingToolbarTopConstraint: NSLayoutConstraint?
 
     // Bottom-left HUD (auto-hides on mouse hover, never blocks clicks)
     private let hudContainer = PassThroughHUDView()
@@ -290,7 +287,6 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     private var toolbarPinned = false
     private var captureRequested = false
     private var windowFullscreen = false
-    private var savedWindowedFrame: NSRect?
     private var closing = false
     private var connectTask: Task<Void, Never>?
     private var toastHideTask: Task<Void, Never>?
@@ -350,8 +346,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         window.delegate = self
         window.title = peerName
         window.contentMinSize = NSSize(width: 640, height: 420)
-        window.collectionBehavior.insert(.fullScreenNone)
-        configureZoomButton(window)
+        window.collectionBehavior.insert(.fullScreenPrimary)
         window.isReleasedWhenClosed = false
         window.backgroundColor = .black
         window.center()
@@ -362,21 +357,13 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
         canvasView.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(canvasView)
-        let canvasTop = canvasView.topAnchor.constraint(equalTo: containerView.topAnchor)
-        canvasTopConstraint = canvasTop
         NSLayoutConstraint.activate([
             canvasView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
             canvasView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-            canvasTop,
+            canvasView.topAnchor.constraint(equalTo: containerView.topAnchor),
             canvasView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor)
         ])
         window.initialFirstResponder = canvasView
-    }
-
-    private func configureZoomButton(_ window: NSWindow) {
-        let zoomButton = window.standardWindowButton(.zoomButton)
-        zoomButton?.target = self
-        zoomButton?.action = #selector(toggleFullscreenAction)
     }
 
     private func configureBottomLeftHUD() {
@@ -490,17 +477,13 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         floatingToolbar.addSubview(barStack)
         containerView.addSubview(floatingToolbar)
 
-        let revealTop = revealHandle.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 6)
-        let toolbarTop = floatingToolbar.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 12)
-        revealHandleTopConstraint = revealTop
-        floatingToolbarTopConstraint = toolbarTop
         NSLayoutConstraint.activate([
-            revealTop,
+            revealHandle.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 6),
             revealHandle.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
             revealHandle.widthAnchor.constraint(equalToConstant: 56),
             revealHandle.heightAnchor.constraint(equalToConstant: 12),
 
-            toolbarTop,
+            floatingToolbar.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 12),
             floatingToolbar.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
             floatingToolbar.heightAnchor.constraint(equalToConstant: 40),
             barStack.leadingAnchor.constraint(equalTo: floatingToolbar.leadingAnchor, constant: 5),
@@ -1424,42 +1407,8 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         refreshToolbarButtonAppearances()
     }
 
-    private func updateTopSafeAreaInset(_ topInset: CGFloat) {
-        let clamped = max(0, topInset)
-        canvasTopConstraint?.constant = clamped
-        revealHandleTopConstraint?.constant = clamped + 6
-        floatingToolbarTopConstraint?.constant = clamped + 12
-        containerView.layoutSubtreeIfNeeded()
-    }
-
     @objc private func toggleFullscreenAction() {
-        guard let window else { return }
-        if windowFullscreen {
-            windowFullscreen = false
-            NSApp.presentationOptions = []
-            updateTopSafeAreaInset(0)
-            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            window.title = peerName
-            if let savedWindowedFrame {
-                window.setFrame(savedWindowedFrame, display: true)
-            } else {
-                window.center()
-            }
-            savedWindowedFrame = nil
-            configureZoomButton(window)
-        } else {
-            guard let screen = window.screen ?? NSScreen.main else { return }
-            savedWindowedFrame = window.frame
-            window.styleMask = [.borderless]
-            window.setFrame(screen.frame, display: true)
-            updateTopSafeAreaInset(screen.safeAreaInsets.top)
-            windowFullscreen = true
-            NSApp.presentationOptions = [.hideMenuBar, .hideDock]
-        }
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(canvasView)
-        refreshToolbarButtonAppearances()
-        updateCaptureState()
+        window?.toggleFullScreen(nil)
     }
 
     @objc private func disconnectAction() {
@@ -1495,29 +1444,37 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - NSWindowDelegate
 
-    func windowDidChangeScreen(_ notification: Notification) {
-        guard windowFullscreen, let screen = window?.screen else { return }
-        window?.setFrame(screen.frame, display: true)
-        updateTopSafeAreaInset(screen.safeAreaInsets.top)
+    func window(
+        _ window: NSWindow,
+        willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
+    ) -> NSApplication.PresentationOptions {
+        return [.fullScreen, .hideMenuBar, .hideDock]
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        windowFullscreen = true
+        window?.makeFirstResponder(canvasView)
+        refreshToolbarButtonAppearances()
+        updateCaptureState()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        windowFullscreen = false
+        window?.makeFirstResponder(canvasView)
+        refreshToolbarButtonAppearances()
+        updateCaptureState()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        if windowFullscreen {
-            NSApp.presentationOptions = [.hideMenuBar, .hideDock]
-        }
         updateCaptureState()
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        if windowFullscreen {
-            NSApp.presentationOptions = []
-        }
         releaseModifierKeys()
         updateCaptureState()
     }
 
     func windowWillClose(_ notification: Notification) {
-        NSApp.presentationOptions = []
         windowFullscreen = false
         closing = true
         connectTask?.cancel()
