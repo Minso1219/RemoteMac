@@ -9,6 +9,7 @@ struct ViewerDisplayInfo: Decodable, Equatable, Sendable {
     let pixelHeight: Int?
     let primary: Bool?
     let isVirtual: Bool?
+    let mirrored: Bool?
     let hdr: Bool?
     let canRestore: Bool?
     let modes: [[Int]]?
@@ -31,6 +32,7 @@ struct ViewerHostStatus: Decodable, Sendable {
     let platform: String?
     let codecs: [String]?
     let displays: [ViewerDisplayInfo]?
+    let virtualDisplays: Bool?
 
     var supportsHEVC: Bool {
         (codecs ?? []).contains { $0.uppercased() == "H265" || $0.uppercased() == "HEVC" }
@@ -235,10 +237,12 @@ final class ViewerAPIClient: @unchecked Sendable {
         displayId: String,
         width: Int,
         height: Int,
-        hiDPI: Bool
+        hiDPI: Bool,
+        mirror: Bool? = nil
     ) async throws -> ViewerDisplayInfo {
         let encodedID = encodePathSegment(displayId)
-        let payload: [String: Any] = ["width": width, "height": height, "hiDPI": hiDPI]
+        var payload: [String: Any] = ["width": width, "height": height, "hiDPI": hiDPI]
+        if let mirror { payload["mirror"] = mirror }
         let body = try JSONSerialization.data(withJSONObject: payload)
         let data = try await send(
             path: "/api/displays/\(encodedID)/mode",
@@ -247,6 +251,22 @@ final class ViewerAPIClient: @unchecked Sendable {
             contentType: "application/json"
         )
         return try JSONDecoder().decode(ViewerDisplayInfo.self, from: data)
+    }
+
+    func createVirtualDisplay(width: Int, height: Int, hiDPI: Bool, mirror: Bool) async throws -> ViewerDisplayInfo {
+        let payload: [String: Any] = ["width": width, "height": height, "hiDPI": hiDPI, "mirror": mirror]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let data = try await send(
+            path: "/api/displays",
+            method: "POST",
+            body: body,
+            contentType: "application/json"
+        )
+        return try JSONDecoder().decode(ViewerDisplayInfo.self, from: data)
+    }
+
+    func removeVirtualDisplay(displayId: String) async throws {
+        _ = try await send(path: "/api/displays/\(encodePathSegment(displayId))", method: "DELETE", body: nil)
     }
 
     func restoreDisplayMode(displayId: String) async throws -> ViewerDisplayInfo {

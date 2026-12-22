@@ -189,6 +189,11 @@ private final class TailRemotePillButton: NSButton {
     }
 }
 
+private final class ViewerWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
 @MainActor
 final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     private struct BitrateOption {
@@ -226,6 +231,9 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
     private let containerView = NSView()
     private let canvasView = RemoteVideoCanvasView()
+    private var canvasTopConstraint: NSLayoutConstraint?
+    private var revealHandleTopConstraint: NSLayoutConstraint?
+    private var floatingToolbarTopConstraint: NSLayoutConstraint?
 
     // Bottom-left HUD (auto-hides on mouse hover, never blocks clicks)
     private let hudContainer = PassThroughHUDView()
@@ -244,6 +252,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     private let hudToggleButton = TailRemotePillButton()
     private let fullscreenButton = TailRemotePillButton()
     private let reconnectButton = TailRemotePillButton()
+    private let disconnectButton = TailRemotePillButton()
     private let collapseButton = TailRemotePillButton()
 
     private let toastContainer = NSView()
@@ -281,6 +290,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     private var toolbarPinned = false
     private var captureRequested = false
     private var windowFullscreen = false
+    private var savedWindowedFrame: NSRect?
     private var closing = false
     private var connectTask: Task<Void, Never>?
     private var toastHideTask: Task<Void, Never>?
@@ -307,7 +317,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         self.onClose = onClose
         self.api = ViewerAPIClient(baseURL: url)
 
-        let window = NSWindow(
+        let window = ViewerWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
@@ -340,7 +350,8 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         window.delegate = self
         window.title = peerName
         window.contentMinSize = NSSize(width: 640, height: 420)
-        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.collectionBehavior.insert(.fullScreenNone)
+        configureZoomButton(window)
         window.isReleasedWhenClosed = false
         window.backgroundColor = .black
         window.center()
@@ -351,13 +362,21 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
         canvasView.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(canvasView)
+        let canvasTop = canvasView.topAnchor.constraint(equalTo: containerView.topAnchor)
+        canvasTopConstraint = canvasTop
         NSLayoutConstraint.activate([
             canvasView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
             canvasView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-            canvasView.topAnchor.constraint(equalTo: containerView.topAnchor),
+            canvasTop,
             canvasView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor)
         ])
         window.initialFirstResponder = canvasView
+    }
+
+    private func configureZoomButton(_ window: NSWindow) {
+        let zoomButton = window.standardWindowButton(.zoomButton)
+        zoomButton?.target = self
+        zoomButton?.action = #selector(toggleFullscreenAction)
     }
 
     private func configureBottomLeftHUD() {
@@ -443,8 +462,9 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         configureButton(muteButton, title: " 声音", symbol: "speaker.slash.fill", tooltip: "开启/静音远端声音", action: #selector(toggleMuteAction))
         configureButton(captureButton, title: " 快捷键", symbol: "keyboard", tooltip: "捕获 macOS 组合快捷键 (⌃⌥Esc 切换)", action: #selector(toggleCaptureAction))
         configureButton(hudToggleButton, symbol: "gauge.with.dots.needle.bottom.50percent", tooltip: "显示/隐藏左下角状态栏", action: #selector(toggleHUDAction))
-        configureButton(fullscreenButton, symbol: "arrow.up.left.and.arrow.down.right", tooltip: "切换全屏", action: #selector(toggleFullscreenAction))
+        configureButton(fullscreenButton, symbol: "arrow.up.left.and.arrow.down.right", tooltip: "进入全屏", action: #selector(toggleFullscreenAction))
         configureButton(reconnectButton, symbol: "arrow.clockwise", tooltip: "重新连接", action: #selector(reconnectAction))
+        configureButton(disconnectButton, symbol: "xmark.circle", tooltip: "退出远程", action: #selector(disconnectAction))
         configureButton(collapseButton, symbol: "chevron.up", tooltip: "收起控制栏", action: #selector(collapseToolbarAction))
 
         let div1 = makeDivider()
@@ -460,6 +480,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
             hudToggleButton,
             fullscreenButton,
             reconnectButton,
+            disconnectButton,
             collapseButton
         ])
         barStack.orientation = .horizontal
@@ -469,13 +490,17 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         floatingToolbar.addSubview(barStack)
         containerView.addSubview(floatingToolbar)
 
+        let revealTop = revealHandle.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 6)
+        let toolbarTop = floatingToolbar.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 12)
+        revealHandleTopConstraint = revealTop
+        floatingToolbarTopConstraint = toolbarTop
         NSLayoutConstraint.activate([
-            revealHandle.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 6),
+            revealTop,
             revealHandle.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
             revealHandle.widthAnchor.constraint(equalToConstant: 56),
             revealHandle.heightAnchor.constraint(equalToConstant: 12),
 
-            floatingToolbar.topAnchor.constraint(equalTo: containerView.topAnchor, constant: 12),
+            toolbarTop,
             floatingToolbar.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
             floatingToolbar.heightAnchor.constraint(equalToConstant: 40),
             barStack.leadingAnchor.constraint(equalTo: floatingToolbar.leadingAnchor, constant: 5),
@@ -732,9 +757,11 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         hudToggleButton.contentTintColor = showHUD ? .systemBlue : NSColor.white.withAlphaComponent(0.55)
         hudToggleButton.isActiveHighlight = showHUD
 
+        let fullscreenLabel = windowFullscreen ? "退出全屏" : "进入全屏"
+        fullscreenButton.toolTip = fullscreenLabel
         fullscreenButton.image = NSImage(
             systemSymbolName: windowFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-            accessibilityDescription: "全屏"
+            accessibilityDescription: fullscreenLabel
         )?.withSymbolConfiguration(cfg)
     }
 
@@ -1036,6 +1063,29 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
                 restoreItem.target = self
                 menu.addItem(restoreItem)
             }
+
+            if active.isVirtual == true {
+                menu.addItem(.separator())
+                for (title, mirror) in [("镜像物理屏", true), ("扩展桌面", false)] {
+                    let item = NSMenuItem(title: title, action: #selector(selectVirtualDisplayLayout(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.tag = mirror ? 1 : 0
+                    item.state = (active.mirrored == true) == mirror ? .on : .off
+                    menu.addItem(item)
+                }
+                let removeItem = NSMenuItem(title: "移除虚拟显示器", action: #selector(removeVirtualDisplayAction), keyEquivalent: "")
+                removeItem.target = self
+                menu.addItem(removeItem)
+            } else if hostStatus?.virtualDisplays != false {
+                menu.addItem(.separator())
+                let virtualItem = NSMenuItem(
+                    title: "使用虚拟显示器（匹配当前窗口）",
+                    action: #selector(useVirtualDisplayAction),
+                    keyEquivalent: ""
+                )
+                virtualItem.target = self
+                menu.addItem(virtualItem)
+            }
         } else {
             let empty = NSMenuItem(title: "暂无显示器信息", action: nil, keyEquivalent: "")
             empty.isEnabled = false
@@ -1077,10 +1127,104 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func matchWindowResolutionAction() {
         guard let active = currentDisplay else { return }
-        let targetW = max(800, Int(canvasView.bounds.width.rounded()))
-        let targetH = max(600, Int(canvasView.bounds.height.rounded()))
-        let isRetina = (window?.backingScaleFactor ?? 2.0) >= 2.0
-        applyDisplayMode(displayId: active.id, width: targetW, height: targetH, hiDPI: isRetina)
+        let isVirtual = active.isVirtual == true
+        let mode = windowDisplayMode(minimumWidth: isVirtual ? 640 : 800)
+        applyDisplayMode(
+            displayId: active.id,
+            width: mode.width,
+            height: mode.height,
+            hiDPI: mode.hiDPI,
+            mirror: isVirtual ? (active.mirrored ?? true) : nil
+        )
+    }
+
+    private func windowDisplayMode(minimumWidth: Int = 640) -> (width: Int, height: Int, hiDPI: Bool) {
+        (
+            max(minimumWidth, Int(canvasView.bounds.width.rounded())),
+            max(600, Int(canvasView.bounds.height.rounded())),
+            (window?.backingScaleFactor ?? 2.0) >= 2.0
+        )
+    }
+
+    @objc private func selectVirtualDisplayLayout(_ sender: NSMenuItem) {
+        guard let active = currentDisplay, active.isVirtual == true else { return }
+        let mirror = sender.tag == 1
+        applyDisplayMode(
+            displayId: active.id,
+            width: active.width,
+            height: active.height,
+            hiDPI: active.isHiDPI,
+            mirror: mirror,
+            layoutTitle: sender.title
+        )
+    }
+
+    @objc private func useVirtualDisplayAction() {
+        let mode = windowDisplayMode()
+        let existing = displays.first(where: { $0.isVirtual == true })
+        let api = self.api
+        Task { @MainActor [weak self] in
+            do {
+                let virtualDisplay: ViewerDisplayInfo
+                if let existing {
+                    virtualDisplay = try await api.setDisplayMode(
+                        displayId: existing.id,
+                        width: mode.width,
+                        height: mode.height,
+                        hiDPI: mode.hiDPI,
+                        mirror: existing.mirrored ?? true
+                    )
+                } else {
+                    virtualDisplay = try await api.createVirtualDisplay(
+                        width: mode.width, height: mode.height, hiDPI: mode.hiDPI, mirror: true
+                    )
+                }
+                let status = try await api.fetchStatus()
+                guard let self, !self.closing, self.api === api else { return }
+                self.hostStatus = status
+                self.displays = status.displays ?? (self.displays.filter { $0.id != virtualDisplay.id } + [virtualDisplay])
+                try await self.activateDisplay(virtualDisplay.id)
+                guard !self.closing, self.api === api else { return }
+                self.showToast("已切换到虚拟显示器")
+            } catch {
+                guard let self, !self.closing, self.api === api else { return }
+                self.showToast("使用虚拟显示器失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    @objc private func removeVirtualDisplayAction() {
+        guard let active = currentDisplay, active.isVirtual == true else { return }
+        let api = self.api
+        Task { @MainActor [weak self] in
+            do {
+                try await api.removeVirtualDisplay(displayId: active.id)
+                let status = try await api.fetchStatus()
+                guard let self, !self.closing, self.api === api else { return }
+                self.hostStatus = status
+                self.displays = status.displays ?? self.displays.filter { $0.id != active.id }
+                let remaining = self.displays.first(where: { $0.primary == true }) ?? self.displays.first
+                try await self.activateDisplay(remaining?.id)
+                guard !self.closing, self.api === api else { return }
+                self.showToast("已移除虚拟显示器")
+            } catch {
+                guard let self, !self.closing, self.api === api else { return }
+                self.showToast("移除虚拟显示器失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func activateDisplay(_ displayID: String?) async throws {
+        currentDisplayID = displayID
+        refreshHUDText()
+        if let displayID, let currentSessionID {
+            try await api.switchDisplay(
+                sessionID: currentSessionID,
+                displayId: displayID,
+                maxBitrateMbps: Self.bitrateOptions[selectedBitrateIndex].mbps,
+                fps: selectedFPS
+            )
+        }
     }
 
     @objc private func selectResolutionMenuItem(_ sender: NSMenuItem) {
@@ -1088,21 +1232,32 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         applyDisplayMode(displayId: token.displayId, width: token.width, height: token.height, hiDPI: token.hiDPI)
     }
 
-    private func applyDisplayMode(displayId: String, width: Int, height: Int, hiDPI: Bool) {
-        Task { [weak self] in
-            guard let self else { return }
+    private func applyDisplayMode(
+        displayId: String, width: Int, height: Int, hiDPI: Bool, mirror: Bool? = nil, layoutTitle: String? = nil
+    ) {
+        let api = self.api
+        Task { @MainActor [weak self] in
             do {
-                let updated = try await self.api.setDisplayMode(displayId: displayId, width: width, height: height, hiDPI: hiDPI)
-                await MainActor.run {
-                    self.replaceDisplayInfo(updated)
-                    self.refreshHUDText()
+                let updated = try await api.setDisplayMode(
+                    displayId: displayId, width: width, height: height, hiDPI: hiDPI, mirror: mirror
+                )
+                guard let self, !self.closing, self.api === api else { return }
+                self.replaceDisplayInfo(updated)
+                if let layoutTitle {
+                    let status = try await api.fetchStatus()
+                    guard !self.closing, self.api === api else { return }
+                    self.hostStatus = status
+                    self.displays = status.displays ?? self.displays
+                    self.showToast("已切换为\(layoutTitle)")
+                } else {
                     let tag = updated.isHiDPI ? " HiDPI" : ""
                     self.showToast("已切换分辨率为 \(updated.width)×\(updated.height)\(tag)")
                 }
+                self.refreshHUDText()
             } catch {
-                await MainActor.run {
-                    self.showToast("修改分辨率失败：\(error.localizedDescription)")
-                }
+                guard let self, !self.closing, self.api === api else { return }
+                let action = layoutTitle == nil ? "修改分辨率" : "切换显示布局"
+                self.showToast("\(action)失败：\(error.localizedDescription)")
             }
         }
     }
@@ -1269,8 +1424,46 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         refreshToolbarButtonAppearances()
     }
 
+    private func updateTopSafeAreaInset(_ topInset: CGFloat) {
+        let clamped = max(0, topInset)
+        canvasTopConstraint?.constant = clamped
+        revealHandleTopConstraint?.constant = clamped + 6
+        floatingToolbarTopConstraint?.constant = clamped + 12
+        containerView.layoutSubtreeIfNeeded()
+    }
+
     @objc private func toggleFullscreenAction() {
-        window?.toggleFullScreen(nil)
+        guard let window else { return }
+        if windowFullscreen {
+            windowFullscreen = false
+            NSApp.presentationOptions = []
+            updateTopSafeAreaInset(0)
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.title = peerName
+            if let savedWindowedFrame {
+                window.setFrame(savedWindowedFrame, display: true)
+            } else {
+                window.center()
+            }
+            savedWindowedFrame = nil
+            configureZoomButton(window)
+        } else {
+            guard let screen = window.screen ?? NSScreen.main else { return }
+            savedWindowedFrame = window.frame
+            window.styleMask = [.borderless]
+            window.setFrame(screen.frame, display: true)
+            updateTopSafeAreaInset(screen.safeAreaInsets.top)
+            windowFullscreen = true
+            NSApp.presentationOptions = [.hideMenuBar, .hideDock]
+        }
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(canvasView)
+        refreshToolbarButtonAppearances()
+        updateCaptureState()
+    }
+
+    @objc private func disconnectAction() {
+        window?.close()
     }
 
     @objc private func reconnectAction() {
@@ -1302,28 +1495,30 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - NSWindowDelegate
 
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard windowFullscreen, let screen = window?.screen else { return }
+        window?.setFrame(screen.frame, display: true)
+        updateTopSafeAreaInset(screen.safeAreaInsets.top)
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
+        if windowFullscreen {
+            NSApp.presentationOptions = [.hideMenuBar, .hideDock]
+        }
         updateCaptureState()
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        if windowFullscreen {
+            NSApp.presentationOptions = []
+        }
         releaseModifierKeys()
         updateCaptureState()
     }
 
-    func windowDidEnterFullScreen(_ notification: Notification) {
-        windowFullscreen = true
-        refreshToolbarButtonAppearances()
-        updateCaptureState()
-    }
-
-    func windowDidExitFullScreen(_ notification: Notification) {
-        windowFullscreen = false
-        refreshToolbarButtonAppearances()
-        updateCaptureState()
-    }
-
     func windowWillClose(_ notification: Notification) {
+        NSApp.presentationOptions = []
+        windowFullscreen = false
         closing = true
         connectTask?.cancel()
         hideToast()
