@@ -425,14 +425,6 @@ void tailrtc_set_preferred_codec(tailrtc_t *rtc, const char *codec)
     rtc->preferred_codec[n] = '\0';
 }
 
-void tailrtc_set_prefer_h265_main10(tailrtc_t *rtc, int enabled)
-{
-    if (!rtc) {
-        return;
-    }
-    rtc->prefer_h265_main10 = enabled ? 1 : 0;
-}
-
 void tailrtc_set_tailscale_only(tailrtc_t *rtc, int enabled)
 {
     if (!rtc) {
@@ -473,10 +465,6 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
     }
 
     const char *pref = rtc->preferred_codec[0] ? rtc->preferred_codec : NULL;
-    if (rtc->prefer_h265_main10 && pref &&
-        (strcasecmp(pref, "H265") == 0 || strcasecmp(pref, "HEVC") == 0)) {
-        pref = "H265-MAIN10";
-    }
     if (tailrtc_sdp_parse_offer_ex(offer_sdp, pref, &rtc->offer) != 0) {
         return -3;
     }

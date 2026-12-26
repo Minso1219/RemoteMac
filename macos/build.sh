@@ -74,7 +74,7 @@ cp Packaging/TailRemote.icns "$app/Contents/Resources/"
 rm -f "$app/Contents/Library/LaunchDaemons/"*.plist
 cp Packaging/com.minso.remotemac.daemon.plist "$app/Contents/Library/LaunchDaemons/"
 cp "$products/TailRemote" "$app/Contents/MacOS/"
-rsync -a --delete ../web/ "$app/Contents/Resources/Web/"
+rsync -a --delete --exclude '.DS_Store' ../web/ "$app/Contents/Resources/Web/"
 
 webrtc_fw=""
 if [[ -d "$products/WebRTC.framework" ]]; then
@@ -91,11 +91,33 @@ if [[ -z "$webrtc_fw" || ! -d "$webrtc_fw" ]]; then
     exit 1
 fi
 cp -R "$webrtc_fw" "$app/Contents/Frameworks/WebRTC.framework"
+bundled_webrtc="$app/Contents/Frameworks/WebRTC.framework"
+webrtc_bin="$bundled_webrtc/Versions/A/WebRTC"
+if [[ ! -f "$webrtc_bin" && -f "$bundled_webrtc/WebRTC" && ! -L "$bundled_webrtc/WebRTC" ]]; then
+    webrtc_bin="$bundled_webrtc/WebRTC"
+fi
+if [[ -f "$webrtc_bin" ]]; then
+    webrtc_archs=$(lipo -archs "$webrtc_bin" 2>/dev/null || true)
+    if [[ "$webrtc_archs" == *" "* ]] && grep -qw -- "$arch" <<< "$webrtc_archs"; then
+        lipo -thin "$arch" "$webrtc_bin" -output "${webrtc_bin}.thin"
+        mv "${webrtc_bin}.thin" "$webrtc_bin"
+        chmod +x "$webrtc_bin"
+    fi
+fi
+# Remove build-time headers/modules and their top-level symlinks so codesign sees no dangling symlinks.
+rm -rf \
+    "$bundled_webrtc/Headers" \
+    "$bundled_webrtc/Modules" \
+    "$bundled_webrtc/Versions/A/Headers" \
+    "$bundled_webrtc/Versions/A/Modules"
+
+codesign --remove-signature "$app/Contents/MacOS/TailRemote" 2>/dev/null || true
 if ! otool -l "$app/Contents/MacOS/TailRemote" | grep -q "@executable_path/../Frameworks"; then
     install_name_tool -add_rpath "@executable_path/../Frameworks" "$app/Contents/MacOS/TailRemote"
 fi
 
 if [[ "$configuration" == "release" ]]; then
+    strip -x "$app/Contents/MacOS/TailRemote"
     # Served dynamically (180x180 PNG cached from TailRemote.icns) by Server.swift.
     rm -f "$app/Contents/Resources/Web/icon-180.png"
     python3 ../scripts/minify-web.py "$app/Contents/Resources/Web"

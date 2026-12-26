@@ -99,12 +99,6 @@ void tailrtc_destroy(tailrtc_t *rtc);
 void tailrtc_set_preferred_codec(tailrtc_t *rtc, const char *codec);
 
 /*
- * Enables (1) or disables (0) HEVC Main10 (profile-id=2) preference during SDP
- * negotiation before calling tailrtc_handle_offer().
- */
-void tailrtc_set_prefer_h265_main10(tailrtc_t *rtc, int enabled);
-
-/*
  * Enables (1) or disables (0) strict Tailscale-only ICE/UDP enforcement
  * (100.64.0.0/10 and fd7a:115c:a1e0::/48) before calling tailrtc_handle_offer().
  */

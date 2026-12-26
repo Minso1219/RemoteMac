@@ -13,7 +13,6 @@ struct DesktopPeer: Sendable, Equatable {
     let lastSeen: Date?
     let discoveredLANAddresses: Set<String>
 
-    var primaryLAN: LANInterface? { lan.first }
     var canWake: Bool { !lan.isEmpty }
 
     init(

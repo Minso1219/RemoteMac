@@ -471,7 +471,6 @@ struct tailrtc_s {
     char local_ufrag[16];
     char local_pwd[32];
     char preferred_codec[16];
-    int prefer_h265_main10;
     uint64_t ice_tie_breaker;
     uint32_t video_ssrc;
     uint32_t rtx_ssrc;
