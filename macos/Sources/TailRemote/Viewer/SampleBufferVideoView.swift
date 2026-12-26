@@ -8,12 +8,25 @@ final class SampleBufferVideoView: NSView, RTCVideoRenderer {
     // Update layer geometry on the main actor and serialize media operations on renderQueue.
     nonisolated(unsafe) let displayLayer = AVSampleBufferDisplayLayer()
 
+    private struct FormatDescriptionCache {
+        let width: Int
+        let height: Int
+        let pixelFormat: OSType
+        let primaries: String?
+        let transfer: String?
+        let matrix: String?
+        let formatDescription: CMVideoFormatDescription
+    }
+
     private let renderQueue = DispatchQueue(label: "TailRemote.videoDisplay", qos: .userInteractive)
-    // The pool and submitted rotation are confined to renderQueue.
+    // The pool, format cache, and submitted rotation are confined to renderQueue.
     private nonisolated(unsafe) var pixelBufferPool: CVPixelBufferPool?
     private nonisolated(unsafe) var poolSize: CGSize = .zero
+    private nonisolated(unsafe) var formatCache: FormatDescriptionCache?
     private nonisolated(unsafe) var submittedRotation: RTCVideoRotation = ._0
     private var rotation: RTCVideoRotation = ._0
+
+    var onDecodeRecoveryNeeded: (() -> Void)?
 
     private let workspaceNotifications = NSWorkspace.shared.notificationCenter
     private var wakeObserver: NSObjectProtocol?
@@ -30,6 +43,9 @@ final class SampleBufferVideoView: NSView, RTCVideoRenderer {
             forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil
         ) { [weak self] _ in
             self?.scheduleFlush()
+            DispatchQueue.main.async { [weak self] in
+                self?.onDecodeRecoveryNeeded?()
+            }
         }
         observeDecodeFailure(.AVSampleBufferDisplayLayerFailedToDecode, object: displayLayer)
         if #available(macOS 14.0, *) {
@@ -96,7 +112,7 @@ final class SampleBufferVideoView: NSView, RTCVideoRenderer {
         // Keep frame preparation synchronous so the render queue cannot accumulate stale frames.
         renderQueue.sync {
             guard let pixelBuffer = makePixelBuffer(from: frame),
-                  let sampleBuffer = Self.makeSampleBuffer(from: pixelBuffer, timestampNs: frame.timeStampNs) else { return }
+                  let sampleBuffer = Self.makeSampleBuffer(from: pixelBuffer, timestampNs: frame.timeStampNs, cache: &formatCache) else { return }
 
             let rotation = frame.rotation
             if submittedRotation != rotation {
@@ -124,6 +140,9 @@ final class SampleBufferVideoView: NSView, RTCVideoRenderer {
     private func observeDecodeFailure(_ name: Notification.Name, object: AnyObject) {
         let observer = NotificationCenter.default.addObserver(forName: name, object: object, queue: nil) { [weak self] _ in
             self?.scheduleFlush()
+            DispatchQueue.main.async { [weak self] in
+                self?.onDecodeRecoveryNeeded?()
+            }
         }
         decodeFailureObservers.append(observer)
     }
@@ -131,6 +150,9 @@ final class SampleBufferVideoView: NSView, RTCVideoRenderer {
     private nonisolated func scheduleFlush(removeImage: Bool = false) {
         renderQueue.async { [weak self] in
             guard let self else { return }
+            if removeImage {
+                formatCache = nil
+            }
             if #available(macOS 14.0, *) {
                 let renderer = displayLayer.sampleBufferRenderer
                 if removeImage {
@@ -198,10 +220,47 @@ final class SampleBufferVideoView: NSView, RTCVideoRenderer {
     }
 
     nonisolated static func makeSampleBuffer(from pixelBuffer: CVPixelBuffer, timestampNs: Int64) -> CMSampleBuffer? {
-        var format: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: nil, imageBuffer: pixelBuffer, formatDescriptionOut: &format
-        ) == noErr, let format else { return nil }
+        var cache: FormatDescriptionCache?
+        return makeSampleBuffer(from: pixelBuffer, timestampNs: timestampNs, cache: &cache)
+    }
+
+    private nonisolated static func makeSampleBuffer(
+        from pixelBuffer: CVPixelBuffer,
+        timestampNs: Int64,
+        cache: inout FormatDescriptionCache?
+    ) -> CMSampleBuffer? {
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let primaries = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) as? String
+        let transfer = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) as? String
+        let matrix = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
+
+        let format: CMVideoFormatDescription
+        if let existing = cache,
+           existing.width == width,
+           existing.height == height,
+           existing.pixelFormat == pixelFormat,
+           existing.primaries == primaries,
+           existing.transfer == transfer,
+           existing.matrix == matrix {
+            format = existing.formatDescription
+        } else {
+            var created: CMVideoFormatDescription?
+            guard CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: nil, imageBuffer: pixelBuffer, formatDescriptionOut: &created
+            ) == noErr, let created else { return nil }
+            format = created
+            cache = FormatDescriptionCache(
+                width: width,
+                height: height,
+                pixelFormat: pixelFormat,
+                primaries: primaries,
+                transfer: transfer,
+                matrix: matrix,
+                formatDescription: created
+            )
+        }
 
         let pts = timestampNs > 0 ? CMTime(value: timestampNs, timescale: 1_000_000_000) : .zero
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: pts, decodeTimeStamp: .invalid)

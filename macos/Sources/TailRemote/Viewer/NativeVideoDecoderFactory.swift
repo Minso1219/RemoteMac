@@ -1,6 +1,7 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import os
 import VideoToolbox
 import WebRTC
 
@@ -13,6 +14,11 @@ final class NativeVideoToolboxHEVCDecoder: NSObject, RTCVideoDecoder {
     private var vps: Data?
     private var sps: Data?
     private var pps: Data?
+    private let needsSessionReset = OSAllocatedUnfairLock(initialState: false)
+
+    deinit {
+        invalidateSession(waitForAsyncFrames: false)
+    }
 
     func setCallback(_ callback: @escaping RTCVideoDecoderCallback) {
         self.callback = callback
@@ -23,20 +29,28 @@ final class NativeVideoToolboxHEVCDecoder: NSObject, RTCVideoDecoder {
     }
 
     func release() -> Int {
-        if let session {
-            VTDecompressionSessionWaitForAsynchronousFrames(session)
-            VTDecompressionSessionInvalidate(session)
-        }
-        session = nil
-        formatDescription = nil
+        invalidateSession(waitForAsyncFrames: true)
         vps = nil
         sps = nil
         pps = nil
+        callback = nil
         return 0
     }
 
     func implementationName() -> String {
         "VideoToolbox HEVC Decoder"
+    }
+
+    private func invalidateSession(waitForAsyncFrames: Bool) {
+        if let session {
+            if waitForAsyncFrames {
+                VTDecompressionSessionWaitForAsynchronousFrames(session)
+            }
+            VTDecompressionSessionInvalidate(session)
+        }
+        session = nil
+        formatDescription = nil
+        needsSessionReset.withLock { $0 = false }
     }
 
     func decode(
@@ -45,46 +59,86 @@ final class NativeVideoToolboxHEVCDecoder: NSObject, RTCVideoDecoder {
         codecSpecificInfo info: RTCCodecSpecificInfo?,
         renderTimeMs: Int64
     ) -> Int {
-        let nalUnits = Self.splitAnnexB(encodedImage.buffer)
-        guard !nalUnits.isEmpty else { return 0 }
-
+        let buffer = encodedImage.buffer
         var paramSetsChanged = false
-        var vclUnits: [Data] = []
-        for nal in nalUnits {
-            guard !nal.isEmpty else { continue }
-            let nalType = (nal[0] >> 1) & 0x3F
-            switch nalType {
-            case 32: // VPS
-                if vps != nal { vps = nal; paramSetsChanged = true }
-            case 33: // SPS
-                if sps != nal { sps = nal; paramSetsChanged = true }
-            case 34: // PPS
-                if pps != nal { pps = nal; paramSetsChanged = true }
-            case 39, 40: // SEI
-                continue
-            default:
-                vclUnits.append(nal)
+        var vclRanges: [Range<Int>] = []
+        buffer.withUnsafeBytes { raw in
+            let ranges = Self.splitAnnexBRanges(raw)
+            guard !ranges.isEmpty else { return }
+            vclRanges.reserveCapacity(ranges.count)
+            for range in ranges {
+                guard !range.isEmpty else { continue }
+                let nalType = (raw[range.lowerBound] >> 1) & 0x3F
+                switch nalType {
+                case 32: // VPS
+                    if !Self.bytesEqual(vps, raw, range: range) {
+                        vps = Data(bytes: raw.baseAddress!.advanced(by: range.lowerBound), count: range.count)
+                        paramSetsChanged = true
+                    }
+                case 33: // SPS
+                    if !Self.bytesEqual(sps, raw, range: range) {
+                        sps = Data(bytes: raw.baseAddress!.advanced(by: range.lowerBound), count: range.count)
+                        paramSetsChanged = true
+                    }
+                case 34: // PPS
+                    if !Self.bytesEqual(pps, raw, range: range) {
+                        pps = Data(bytes: raw.baseAddress!.advanced(by: range.lowerBound), count: range.count)
+                        paramSetsChanged = true
+                    }
+                case 39, 40: // SEI
+                    continue
+                default:
+                    vclRanges.append(range)
+                }
             }
         }
 
+        if needsSessionReset.withLock({ let flag = $0; $0 = false; return flag }) {
+            invalidateSession(waitForAsyncFrames: false)
+        }
+
         if paramSetsChanged || session == nil {
-            guard let vps, let sps, let pps else { return 0 }
+            guard let vps, let sps, let pps else { return -1 }
             if !configureSession(vps: vps, sps: sps, pps: pps) {
                 return -1
             }
         }
 
-        guard let session, let formatDescription, !vclUnits.isEmpty else { return 0 }
-
-        var hvcc = Data()
-        for nal in vclUnits {
-            var lenBE = UInt32(nal.count).bigEndian
-            withUnsafeBytes(of: &lenBE) { hvcc.append(contentsOf: $0) }
-            hvcc.append(nal)
+        guard !vclRanges.isEmpty else { return 0 }
+        guard let sampleBuffer = makeSampleBuffer(from: buffer, vclRanges: vclRanges, timeStamp: encodedImage.timeStamp) else {
+            return -1
         }
 
+        let rtpTimestamp = Int32(bitPattern: encodedImage.timeStamp)
+        let timestampNs = Int64(encodedImage.timeStamp) * 1_000_000 / 90
+        let status = submitDecode(
+            sampleBuffer: sampleBuffer,
+            rtpTimestamp: rtpTimestamp,
+            timestampNs: timestampNs,
+            flags: [._EnableAsynchronousDecompression]
+        )
+        if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr {
+            invalidateSession(waitForAsyncFrames: false)
+            guard let vps, let sps, let pps, configureSession(vps: vps, sps: sps, pps: pps) else {
+                return -1
+            }
+            let retryStatus = submitDecode(
+                sampleBuffer: sampleBuffer,
+                rtpTimestamp: rtpTimestamp,
+                timestampNs: timestampNs,
+                flags: []
+            )
+            return retryStatus == noErr ? 0 : -1
+        }
+        return status == noErr ? 0 : -1
+    }
+
+    private func makeSampleBuffer(from buffer: Data, vclRanges: [Range<Int>], timeStamp: UInt32) -> CMSampleBuffer? {
+        guard let formatDescription else { return nil }
+        let totalLen = vclRanges.reduce(0) { $0 + 4 + $1.count }
+        guard totalLen > 0 else { return nil }
+
         var blockBuffer: CMBlockBuffer?
-        let totalLen = hvcc.count
         guard CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
             memoryBlock: nil,
@@ -95,23 +149,41 @@ final class NativeVideoToolboxHEVCDecoder: NSObject, RTCVideoDecoder {
             dataLength: totalLen,
             flags: 0,
             blockBufferOut: &blockBuffer
-        ) == kCMBlockBufferNoErr, let blockBuffer else { return -1 }
+        ) == kCMBlockBufferNoErr, let blockBuffer else { return nil }
 
-        let copyStatus = hvcc.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(
-                with: raw.baseAddress!,
-                blockBuffer: blockBuffer,
-                offsetIntoDestination: 0,
-                dataLength: totalLen
-            )
+        let copyStatus: OSStatus = buffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return -1 }
+            var destOffset = 0
+            for range in vclRanges {
+                var lenBE = UInt32(range.count).bigEndian
+                let lenStatus = withUnsafeBytes(of: &lenBE) { lenBytes in
+                    CMBlockBufferReplaceDataBytes(
+                        with: lenBytes.baseAddress!,
+                        blockBuffer: blockBuffer,
+                        offsetIntoDestination: destOffset,
+                        dataLength: 4
+                    )
+                }
+                guard lenStatus == kCMBlockBufferNoErr else { return lenStatus }
+                destOffset += 4
+                let nalStatus = CMBlockBufferReplaceDataBytes(
+                    with: base.advanced(by: range.lowerBound),
+                    blockBuffer: blockBuffer,
+                    offsetIntoDestination: destOffset,
+                    dataLength: range.count
+                )
+                guard nalStatus == kCMBlockBufferNoErr else { return nalStatus }
+                destOffset += range.count
+            }
+            return kCMBlockBufferNoErr
         }
-        guard copyStatus == kCMBlockBufferNoErr else { return -1 }
+        guard copyStatus == kCMBlockBufferNoErr else { return nil }
 
         var sampleBuffer: CMSampleBuffer?
         var sampleSize = totalLen
         var timing = CMSampleTimingInfo(
             duration: .invalid,
-            presentationTimeStamp: CMTime(value: Int64(encodedImage.timeStamp), timescale: 90_000),
+            presentationTimeStamp: CMTime(value: Int64(timeStamp), timescale: 90_000),
             decodeTimeStamp: .invalid
         )
         guard CMSampleBufferCreateReady(
@@ -124,18 +196,29 @@ final class NativeVideoToolboxHEVCDecoder: NSObject, RTCVideoDecoder {
             sampleSizeEntryCount: 1,
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sampleBuffer
-        ) == noErr, let sampleBuffer else { return -1 }
+        ) == noErr else { return nil }
+        return sampleBuffer
+    }
 
-        let rtpTimestamp = Int32(bitPattern: encodedImage.timeStamp)
-        let timestampNs = Int64(encodedImage.timeStamp) * 1_000_000 / 90
+    private func submitDecode(
+        sampleBuffer: CMSampleBuffer,
+        rtpTimestamp: Int32,
+        timestampNs: Int64,
+        flags: VTDecodeFrameFlags
+    ) -> OSStatus {
+        guard let session else { return kVTInvalidSessionErr }
         let cb = callback
         var flagsOut = VTDecodeInfoFlags()
-        let status = VTDecompressionSessionDecodeFrame(
+        return VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
-            flags: [],
+            flags: flags,
             infoFlagsOut: &flagsOut
-        ) { status, _, imageBuffer, _, _ in
+        ) { [weak self] status, _, imageBuffer, _, _ in
+            if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr {
+                self?.needsSessionReset.withLock { $0 = true }
+                return
+            }
             guard status == noErr, let imageBuffer, let cb else { return }
             let frame = RTCVideoFrame(
                 buffer: RTCCVPixelBuffer(pixelBuffer: imageBuffer),
@@ -145,7 +228,6 @@ final class NativeVideoToolboxHEVCDecoder: NSObject, RTCVideoDecoder {
             frame.timeStamp = rtpTimestamp
             cb(frame)
         }
-        return status == noErr ? 0 : -1
     }
 
     private func configureSession(vps: Data, sps: Data, pps: Data) -> Bool {
@@ -198,8 +280,15 @@ final class NativeVideoToolboxHEVCDecoder: NSObject, RTCVideoDecoder {
         return true
     }
 
-    private static func splitAnnexB(_ data: Data) -> [Data] {
-        let bytes = [UInt8](data)
+    private static func bytesEqual(_ existing: Data?, _ raw: UnsafeRawBufferPointer, range: Range<Int>) -> Bool {
+        guard let existing, existing.count == range.count, let base = raw.baseAddress else { return false }
+        return existing.withUnsafeBytes { lhs in
+            guard let lhsBase = lhs.baseAddress else { return false }
+            return memcmp(lhsBase, base.advanced(by: range.lowerBound), range.count) == 0
+        }
+    }
+
+    static func splitAnnexBRanges(_ bytes: UnsafeRawBufferPointer) -> [Range<Int>] {
         let n = bytes.count
         var starts: [(offset: Int, prefixLen: Int)] = []
         var i = 0
@@ -218,15 +307,16 @@ final class NativeVideoToolboxHEVCDecoder: NSObject, RTCVideoDecoder {
             i += 1
         }
         guard !starts.isEmpty else { return [] }
-        var units: [Data] = []
+        var ranges: [Range<Int>] = []
+        ranges.reserveCapacity(starts.count)
         for idx in 0..<starts.count {
             let start = starts[idx].offset + starts[idx].prefixLen
             let end = idx + 1 < starts.count ? starts[idx + 1].offset : n
             if end > start {
-                units.append(Data(bytes[start..<end]))
+                ranges.append(start..<end)
             }
         }
-        return units
+        return ranges
     }
 }
 

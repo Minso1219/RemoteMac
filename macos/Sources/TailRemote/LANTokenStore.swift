@@ -62,7 +62,8 @@ struct LANTokenStore: Sendable {
             return
         }
         let authority = baseURL.port.map { "\(host):\($0)" } ?? host
-        var request = URLRequest(url: baseURL.appendingPathComponent("api/auth"), timeoutInterval: 2.5)
+        let requestURL = baseURL.appendingPathComponent("api/auth")
+        var request = URLRequest(url: requestURL, timeoutInterval: 2.5)
         request.httpMethod = "POST"
         request.setValue("\(scheme)://\(authority)", forHTTPHeaderField: "Origin")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -75,6 +76,12 @@ struct LANTokenStore: Sendable {
             }
             switch response.statusCode {
             case 200:
+                if let headerFields = response.allHeaderFields as? [String: String] {
+                    let cookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: requestURL)
+                    for cookie in cookies {
+                        HTTPCookieStorage.shared.setCookie(cookie)
+                    }
+                }
                 completion(.success(()))
             case 401:
                 completion(.failure(.invalidPasscode))

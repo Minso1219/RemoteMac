@@ -14,7 +14,6 @@ const modifierBits = {
   MetaLeft: 8,
   MetaRight: 8,
 };
-const leftModifierCodes = ['ShiftLeft', 'ControlLeft', 'AltLeft', 'MetaLeft'];
 const buttonBits = [1, 4, 2, 8, 16];
 const swapCodes = {
   ControlLeft: 'MetaLeft',
@@ -196,7 +195,6 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   let lastClick = { button: -1, count: 0 };
   const held = new Set();
   const wireHeld = new Set();
-  const nativeSyntheticMods = new Set();
   const resolvedCodes = new Map();
   const physicalToWire = new Map();
   const metaChordKeys = new Set();
@@ -228,14 +226,12 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     const bit = modifierBits[code] || 0;
     const caps = flags & 16;
     if (action === 'up') {
-      nativeSyntheticMods.delete(code);
       if (!wireHeld.has(code)) return false;
       wireHeld.delete(code);
       const outMods = wireModMask() | caps;
       const ok = transmit({ type: 'key', action: 'up', code, modifiers: outMods, repeat: false });
       if (ok === false) {
         wireHeld.clear();
-        nativeSyntheticMods.clear();
         return false;
       }
       return true;
@@ -244,7 +240,6 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     const ok = transmit({ type: 'key', action: 'down', code, modifiers: outMods, repeat: Boolean(repeat) });
     if (ok === false) {
       wireHeld.clear();
-      nativeSyntheticMods.clear();
       return false;
     }
     wireHeld.add(code);
@@ -273,38 +268,6 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   function key(action, code, flags = 0, repeat = false) {
     queuedMove = null;
     enqueue(() => emitKey(action, code, flags, repeat));
-  }
-  function releaseNativeModifiers(wireModifiers) {
-    for (const code of nativeSyntheticMods) {
-      if (!(wireModifiers & modifierBits[code])) emitKey('up', code);
-    }
-  }
-  function syncNativeModifiers(modifiers = 0) {
-    const wireModifiers = swapEnabled() ? swapModBits(modifiers) : modifiers;
-    queuedMove = null;
-    enqueue(() => releaseNativeModifiers(wireModifiers));
-  }
-  function injectNativeKey(action, code, modifiers = 0, repeat = false) {
-    if (!code || code === 'Unidentified' || (action !== 'down' && action !== 'up')) return;
-    const wireCode = mapWireCode(code);
-    const wireModifiers = swapEnabled() ? swapModBits(modifiers) : modifiers;
-    queuedMove = null;
-    enqueue(() => {
-      if (action === 'up') {
-        emitKey('up', wireCode, wireModifiers);
-        releaseNativeModifiers(wireModifiers);
-        return;
-      }
-      if (!modifierBits[wireCode]) {
-        const missing = (wireModifiers & 0x0f) & ~wireModMask();
-        for (const modCode of leftModifierCodes) {
-          if ((missing & modifierBits[modCode]) && emitKey('down', modCode, 0, false)) {
-            nativeSyntheticMods.add(modCode);
-          }
-        }
-      }
-      emitKey('down', wireCode, wireModifiers, repeat);
-    });
   }
   function consumeLatched() {
     if (!latched.size) return [];
@@ -728,7 +691,6 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     }
     held.clear();
     wireHeld.clear();
-    nativeSyntheticMods.clear();
     resolvedCodes.clear();
     physicalToWire.clear();
     metaChordKeys.clear();
@@ -762,8 +724,6 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   });
   return {
     releaseAll,
-    injectNativeKey,
-    syncNativeModifiers,
     sendSas,
     openSoftKeyboard,
     closeSoftKeyboard,

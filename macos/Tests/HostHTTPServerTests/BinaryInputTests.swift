@@ -922,4 +922,36 @@ final class BinaryInputTests: XCTestCase {
             XCTAssertEqual(posted[1].getIntegerValueField(.keyboardEventKeycode), expected)
         }
     }
+
+    @MainActor
+    func testMagnifyGesturePostsInjectableEventsAndReleasesHeld() throws {
+        var posted: [CGEvent] = []
+        let session = PlatformInputSession(bounds: CGRect(x: 0, y: 0, width: 1001, height: 1001)) {
+            posted.append($0)
+        }
+        let messages: [[String: Any]] = [
+            ["type": "magnify", "phase": "begin", "x": 0.5, "y": 0.5, "magnification": 0.0],
+            ["type": "magnify", "phase": "change", "x": 0.5, "y": 0.5, "magnification": 0.25],
+            ["type": "magnify", "phase": "end", "x": 0.5, "y": 0.5, "magnification": 0.0]
+        ]
+        for payload in messages {
+            let text = String(data: try JSONSerialization.data(withJSONObject: payload), encoding: .utf8)!
+            session.handle(text)
+        }
+        XCTAssertEqual(posted.count, 3)
+        for (idx, expectedPhase) in [Int64(1), Int64(2), Int64(4)].enumerated() {
+            XCTAssertEqual(posted[idx].type.rawValue, 29)
+            XCTAssertEqual(posted[idx].getIntegerValueField(CGEventField(rawValue: 110)!), 8)
+            XCTAssertEqual(posted[idx].getIntegerValueField(CGEventField(rawValue: 132)!), expectedPhase)
+        }
+        XCTAssertEqual(posted[1].getDoubleValueField(CGEventField(rawValue: 113)!), 0.25, accuracy: 0.0001)
+
+        posted.removeAll()
+        let beginText = String(data: try JSONSerialization.data(withJSONObject: ["type": "magnify", "phase": "begin", "x": 0.25, "y": 0.75]), encoding: .utf8)!
+        session.handle(beginText)
+        session.releaseHeld()
+        XCTAssertEqual(posted.count, 2)
+        XCTAssertEqual(posted[0].getIntegerValueField(CGEventField(rawValue: 132)!), 1)
+        XCTAssertEqual(posted[1].getIntegerValueField(CGEventField(rawValue: 132)!), 4)
+    }
 }

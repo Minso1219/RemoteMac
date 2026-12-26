@@ -17,6 +17,7 @@ final class ViewerShortcutInterceptorTests: XCTestCase {
             (0x2D, "KeyN", .maskCommand, 8),
             (0x11, "KeyT", .maskCommand, 8),
             (0x2B, "Comma", .maskCommand, 8),
+            (0x2F, "Period", .maskCommand, 8),
             (0x32, "Backquote", .maskCommand, 8),
             (0x14, "Digit3", [.maskCommand, .maskShift], 9),
             (0x15, "Digit4", [.maskCommand, .maskShift], 9),
@@ -77,6 +78,36 @@ final class ViewerShortcutInterceptorTests: XCTestCase {
         }
         XCTAssertEqual(ViewerShortcutPolicy.modifierBits(from: []), 0)
         XCTAssertEqual(ViewerShortcutPolicy.modifierBits(from: modifiers.reduce([]) { $0.union($1.0) }), 31)
+    }
+
+    func testViewerCaptureStateDefaultsAndToggle() {
+        var state = ViewerCaptureState()
+        XCTAssertFalse(state.isCaptureDesired)
+        XCTAssertTrue(state.shouldRunEventTap(viewerHasFocus: true, isAccessibilityTrusted: true))
+        XCTAssertFalse(state.shouldInterceptShortcuts(viewerHasFocus: true, isAccessibilityTrusted: true))
+        XCTAssertFalse(state.shouldRunEventTap(viewerHasFocus: false, isAccessibilityTrusted: true))
+        XCTAssertFalse(state.shouldRunEventTap(viewerHasFocus: true, isAccessibilityTrusted: false))
+
+        state.toggleCapture()
+        XCTAssertTrue(state.windowedCaptureEnabled)
+        XCTAssertTrue(state.shouldInterceptShortcuts(viewerHasFocus: true, isAccessibilityTrusted: true))
+
+        state.setFullscreen(true)
+        XCTAssertTrue(state.isFullscreen)
+        XCTAssertTrue(state.fullscreenCaptureEnabled)
+        XCTAssertTrue(state.isCaptureDesired)
+
+        state.toggleCapture()
+        XCTAssertFalse(state.fullscreenCaptureEnabled)
+        XCTAssertFalse(state.isCaptureDesired)
+        XCTAssertTrue(state.shouldRunEventTap(viewerHasFocus: true, isAccessibilityTrusted: true))
+
+        state.setFullscreen(false)
+        XCTAssertTrue(state.isCaptureDesired)
+
+        state.setFullscreen(true)
+        XCTAssertTrue(state.fullscreenCaptureEnabled)
+        XCTAssertTrue(state.isCaptureDesired)
     }
 
     private func decide(

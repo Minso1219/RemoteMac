@@ -7,8 +7,24 @@ import ScreenCaptureKit
 import VideoToolbox
 
 final class TailRTCBackend {
+    static let supportsHardwareHEVCEncode: Bool = {
+        var listRef: CFArray?
+        if VTCopyVideoEncoderList(nil, &listRef) == noErr,
+           let list = listRef as? [[CFString: Any]] {
+            for entry in list {
+                let codec = (entry[kVTVideoEncoderList_CodecType] as? NSNumber)?.uint32Value
+                let isHW = (entry[kVTVideoEncoderList_IsHardwareAccelerated] as? Bool) == true
+                if codec == kCMVideoCodecType_HEVC && isHW {
+                    return true
+                }
+            }
+            return false
+        }
+        return VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+    }()
+
     static let supportedCodecs: [String] = {
-        if VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) {
+        if supportsHardwareHEVCEncode {
             return ["H265", "H264"]
         }
         return ["H264"]
@@ -76,6 +92,9 @@ final class TailRTCSession {
     @MainActor private var lastInboundActivityNs: UInt64 = 0
     @MainActor var systemAudioOutput: TailRTCSystemAudioOutput?
     @MainActor var systemAudioCaptureTask: Task<SCStream, Error>?
+    @MainActor var systemAudioRestartTask: Task<Void, Never>?
+    @MainActor var systemAudioWakeObserver: NSObjectProtocol?
+    @MainActor var systemAudioRestartAttempt: Int = 0
 
     struct OwnedVTEncoder {
         let session: VTCompressionSession
@@ -473,9 +492,9 @@ final class TailRTCSession {
         let preferredRaw = (options.preferredCodec ?? "H264").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let wantHEVC: Bool
         if requestedRaw == "H265" || requestedRaw == "HEVC" {
-            wantHEVC = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+            wantHEVC = TailRTCBackend.supportsHardwareHEVCEncode
         } else if requestedRaw == "AUTO" && (preferredRaw == "H265" || preferredRaw == "HEVC") {
-            wantHEVC = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+            wantHEVC = TailRTCBackend.supportsHardwareHEVCEncode
         } else {
             wantHEVC = false
         }

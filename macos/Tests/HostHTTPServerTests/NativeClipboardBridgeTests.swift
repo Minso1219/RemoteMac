@@ -230,6 +230,13 @@ final class NativeClipboardBridgeTests: XCTestCase {
         XCTAssertEqual(readFileURLs(pb), [localURL])
     }
 
+    func testHasSufficientFreeSpaceChecksThresholdAndOverflow() {
+        let dir = FileManager.default.temporaryDirectory
+        XCTAssertTrue(PlatformTransfer.hasSufficientFreeSpace(at: dir, additionalBytes: 1024, minFreeBytes: 1024))
+        XCTAssertFalse(PlatformTransfer.hasSufficientFreeSpace(at: dir, additionalBytes: Int64.max / 2, minFreeBytes: 1024))
+        XCTAssertFalse(PlatformTransfer.hasSufficientFreeSpace(at: dir, additionalBytes: Int64.max, minFreeBytes: Int64.max))
+    }
+
     @MainActor
     private func makePasteboard() -> NSPasteboard {
         NSPasteboard(name: .init("com.minso.remotemac.clipboard-tests.\(UUID().uuidString)"))

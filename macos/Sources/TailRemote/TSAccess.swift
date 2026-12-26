@@ -531,6 +531,7 @@ struct TSAccess: Sendable {
     private static func run(
         _ executable: String,
         _ arguments: [String],
+        timeout: TimeInterval = 8.0,
         preservesRemoteOriginOnFailure: Bool = true
     ) throws -> Data {
         let task = Process()
@@ -552,15 +553,34 @@ struct TSAccess: Sendable {
             invalidateCachedExecutable(executable)
             throw error
         }
-        // Drain stdout and stderr concurrently.
+        // Drain stdout and stderr concurrently with a bounded subprocess timeout.
+        let outBox = LockedData()
         let errBox = LockedData()
-        let errDone = DispatchSemaphore(value: 0)
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.set(pipe.fileHandleForReading.readDataToEndOfFile())
+            group.leave()
+        }
+        group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
             errBox.set(errors.fileHandleForReading.readDataToEndOfFile())
-            errDone.signal()
+            group.leave()
         }
-        let output = pipe.fileHandleForReading.readDataToEndOfFile()
-        errDone.wait()
+        if group.wait(timeout: .now() + timeout) == .timedOut {
+            task.terminate()
+            if group.wait(timeout: .now() + 0.3) == .timedOut, task.isRunning {
+                Darwin.kill(task.processIdentifier, SIGKILL)
+                _ = group.wait(timeout: .now() + 0.2)
+            }
+            invalidateCachedExecutable(executable)
+            throw AccessError(
+                "Tailscale command timed out.",
+                isTransient: true,
+                preservesRemoteOrigin: preservesRemoteOriginOnFailure
+            )
+        }
+        let output = outBox.get()
         let detail = errBox.get()
         task.waitUntilExit()
         guard task.terminationStatus == 0 else {
@@ -599,6 +619,7 @@ final class TailnetRecoveryController {
     private let slowRetryInterval: Duration
     private let sync: @MainActor () async -> Bool
     private let sleep: @MainActor (Duration) async throws -> Void
+    private let shouldContinueRecovery: @MainActor () -> Bool
 
     private var recoveryTask: Task<Void, Never>?
     private var activeSyncTask: Task<Bool, Never>?
@@ -613,7 +634,8 @@ final class TailnetRecoveryController {
         fastRetryCount: Int = defaultFastRetryCount,
         slowRetryInterval: Duration = defaultSlowRetryInterval,
         sync: @escaping @MainActor () async -> Bool,
-        sleep: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        sleep: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        shouldContinueRecovery: @escaping @MainActor () -> Bool = { true }
     ) {
         self.wakeDelay = wakeDelay
         self.networkDebounceDelay = networkDebounceDelay
@@ -622,6 +644,7 @@ final class TailnetRecoveryController {
         self.slowRetryInterval = slowRetryInterval
         self.sync = sync
         self.sleep = sleep
+        self.shouldContinueRecovery = shouldContinueRecovery
     }
 
     var isRecovering: Bool { recoveryTask != nil }
@@ -665,18 +688,20 @@ final class TailnetRecoveryController {
             if expectedGeneration == nil || expectedGeneration == generation {
                 cancelRecovery()
             }
+        } else if !shouldContinueRecovery() {
+            cancelRecovery()
         } else if recoveryTask == nil {
             startLoop(initialDelay: nil, syncImmediately: false)
         }
     }
 
     func handleWake() {
-        guard !stopped else { return }
+        guard !stopped, shouldContinueRecovery() else { return }
         startLoop(initialDelay: wakeDelay, syncImmediately: true)
     }
 
     func handleNetworkSatisfied(isConnected: Bool) {
-        guard !stopped, !isConnected else { return }
+        guard !stopped, !isConnected, shouldContinueRecovery() else { return }
         startLoop(initialDelay: networkDebounceDelay, syncImmediately: true)
     }
 
@@ -712,18 +737,18 @@ final class TailnetRecoveryController {
 
             if syncImmediately {
                 if await self.performSync(requireFreshGeneration: true) { return }
-                guard !Task.isCancelled, !self.stopped else { return }
+                guard !Task.isCancelled, !self.stopped, self.shouldContinueRecovery() else { return }
             }
 
             var fastAttempts = 0
-            while !Task.isCancelled && !self.stopped {
+            while !Task.isCancelled && !self.stopped && self.shouldContinueRecovery() {
                 let delay = fastAttempts < self.fastRetryCount ? self.fastRetryInterval : self.slowRetryInterval
                 if fastAttempts < self.fastRetryCount {
                     fastAttempts += 1
                 }
                 do { try await self.sleep(delay) }
                 catch { return }
-                guard !Task.isCancelled, !self.stopped else { return }
+                guard !Task.isCancelled, !self.stopped, self.shouldContinueRecovery() else { return }
                 if await self.performSync(requireFreshGeneration: true) { return }
             }
         }

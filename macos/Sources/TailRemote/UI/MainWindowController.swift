@@ -64,7 +64,7 @@ final class MainWindowController: NSObject {
                 self?.fitWindowHeight(to: desiredHeight)
             }
             let win = HubWindow(contentViewController: controller)
-            win.title = "TailRemote"
+            win.title = "RemoteMac"
             win.titleVisibility = .hidden
             win.titlebarAppearsTransparent = true
             win.titlebarSeparatorStyle = .none
@@ -82,6 +82,9 @@ final class MainWindowController: NSObject {
             nc.addObserver(self, selector: #selector(windowDidBecomeKey(_:)), name: NSWindow.didBecomeKeyNotification, object: win)
             nc.addObserver(self, selector: #selector(windowWillStartLiveResize(_:)), name: NSWindow.willStartLiveResizeNotification, object: win)
             nc.addObserver(self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification, object: win)
+            nc.addObserver(self, selector: #selector(windowVisibilityChanged(_:)), name: NSWindow.didChangeOcclusionStateNotification, object: win)
+            nc.addObserver(self, selector: #selector(windowVisibilityChanged(_:)), name: NSWindow.didMiniaturizeNotification, object: win)
+            nc.addObserver(self, selector: #selector(windowVisibilityChanged(_:)), name: NSWindow.didDeminiaturizeNotification, object: win)
             win.repositionTrafficLights()
             window = win
             fitWindowHeight(to: controller.naturalContentHeight())
@@ -93,7 +96,7 @@ final class MainWindowController: NSObject {
         window?.makeKeyAndOrderFront(nil)
         window?.repositionTrafficLights()
         NSApp.activate(ignoringOtherApps: true)
-        startPolling()
+        updatePollingForWindowVisibility()
         if shouldRefresh {
             model.refreshPeers()
         }
@@ -149,10 +152,7 @@ final class MainWindowController: NSObject {
     }
 
     @objc private func windowWillClose(_ notification: Notification) {
-        pollTimer?.invalidate()
-        pollTimer = nil
-        peerTimer?.invalidate()
-        peerTimer = nil
+        stopPolling()
         let closingWindow = notification.object as? NSWindow ?? window
         // Hide Dock icon again once closed so TailRemote stays quietly in the menu bar.
         DispatchQueue.main.async {
@@ -163,6 +163,33 @@ final class MainWindowController: NSObject {
                 NSApp.setActivationPolicy(.accessory)
             }
         }
+    }
+
+    @objc private func windowVisibilityChanged(_ notification: Notification) {
+        updatePollingForWindowVisibility()
+    }
+
+    private func updatePollingForWindowVisibility() {
+        guard let window else {
+            stopPolling()
+            return
+        }
+        let isEffectivelyVisible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        if isEffectivelyVisible {
+            if pollTimer == nil || peerTimer == nil {
+                model.refreshLocal()
+                startPolling()
+            }
+        } else {
+            stopPolling()
+        }
+    }
+
+    private func stopPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        peerTimer?.invalidate()
+        peerTimer = nil
     }
 
     private func startPolling() {

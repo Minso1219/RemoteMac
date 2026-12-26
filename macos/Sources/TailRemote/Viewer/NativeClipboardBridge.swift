@@ -182,7 +182,9 @@ final class NativeClipboardBridge {
             guard let self, !Task.isCancelled else { return }
             let fm = FileManager.default
             let root = fm.temporaryDirectory.appendingPathComponent("RemoteMacViewerClipboard", isDirectory: true)
-            Self.pruneClipboardDownloads(in: root)
+            await Task.detached(priority: .utility) {
+                Self.pruneClipboardDownloads(in: root)
+            }.value
             let batch = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
             var keepBatch = false
             defer {
@@ -219,7 +221,7 @@ final class NativeClipboardBridge {
         }
     }
 
-    private static func pruneClipboardDownloads(in root: URL) {
+    private nonisolated static func pruneClipboardDownloads(in root: URL) {
         let fm = FileManager.default
         let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
         let keys: Set<URLResourceKey> = [.contentModificationDateKey]
@@ -310,6 +312,22 @@ final class NativeClipboardBridge {
                 return destination
             }
             let code = errno
+            if code == ENOTSUP || code == EINVAL {
+                if !FileManager.default.fileExists(atPath: destination.path) {
+                    do {
+                        try FileManager.default.moveItem(at: source, to: destination)
+                        return destination
+                    } catch let err as CocoaError where err.code == .fileWriteFileExists {
+                        index += 1
+                        continue
+                    } catch let err as NSError where err.domain == NSPOSIXErrorDomain && err.code == Int(EEXIST) {
+                        index += 1
+                        continue
+                    }
+                }
+                index += 1
+                continue
+            }
             guard code == EEXIST else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
             index += 1
         }
@@ -366,6 +384,59 @@ final class NativeClipboardBridge {
             return
         }
 
+        // 3. Image (PNG / TIFF)
+        let rawPNG = pb.data(forType: .png)
+        let rawTIFF = rawPNG == nil ? pb.data(forType: .tiff) : nil
+        if rawPNG != nil || rawTIFF != nil {
+            lastSyncedChangeCount = currentCount
+            remoteOwnsClipboard = false
+            activeUploadTask?.cancel()
+            let api = self.api
+            activeUploadTask = Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let pngData: Data?
+                    if let rawPNG {
+                        pngData = rawPNG
+                    } else if let rawTIFF {
+                        pngData = await Task.detached(priority: .userInitiated) {
+                            guard let rep = NSBitmapImageRep(data: rawTIFF) else { return nil as Data? }
+                            return rep.representation(using: .png, properties: [:])
+                        }.value
+                    } else {
+                        pngData = nil
+                    }
+                    guard !Task.isCancelled else { return }
+                    guard let pngData, !pngData.isEmpty else {
+                        await MainActor.run { self.onSendPasteKey() }
+                        return
+                    }
+                    let transferId = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))
+                    let filename = "clipboard-\(Int(Date().timeIntervalSince1970)).png"
+                    let res = try await api.uploadData(
+                        pngData,
+                        filename: filename,
+                        transferId: transferId,
+                        destination: "clipboard"
+                    )
+                    guard !Task.isCancelled else { return }
+                    let uploadedPath = res.path ?? "\(transferId)/\(res.name ?? filename)"
+                    _ = try await api.postClipboard(["files": [uploadedPath]])
+                    await MainActor.run {
+                        self.onSendPasteKey()
+                    }
+                } catch {
+                    if !Task.isCancelled {
+                        await MainActor.run {
+                            self.onToast("图片同步失败：\(error.localizedDescription)")
+                            self.onSendPasteKey()
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         // Fallback: pass Cmd+V directly
         onSendPasteKey()
     }
@@ -385,37 +456,90 @@ final class NativeClipboardBridge {
         let api = self.api
         activeUploadTask = Task { [weak self] in
             guard let self else { return }
-            let transferId = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
-            let entries = Self.collectUploadEntries(from: urls)
-            guard !entries.isEmpty else { return }
+            let transferId = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))
+            let entries = await Task.detached(priority: .utility) {
+                Self.collectUploadEntries(from: urls)
+            }.value
+            guard !Task.isCancelled, !entries.isEmpty else { return }
 
             await MainActor.run {
                 self.onToast("正在上传 \(entries.count) 项到远端…")
             }
 
-            var uploadedPaths: [String] = []
             let topLevelRoots = Set(urls.map { $0.lastPathComponent })
+            let dirEntries = entries.filter(\.isDirectory)
+            let fileEntries = entries.filter { !$0.isDirectory }
+            var completedCount = 0
+            var rootPathByIndex: [Int: String] = [:]
+
             do {
-                for (index, entry) in entries.enumerated() {
+                // Upload directories sequentially first to preserve reservation and parent creation order.
+                for (index, entry) in dirEntries.enumerated() {
                     if Task.isCancelled { return }
                     let res = try await api.uploadFile(
                         url: entry.url,
                         relativePath: entry.relativePath,
-                        isDirectory: entry.isDirectory,
-                        transferId: String(transferId),
+                        isDirectory: true,
+                        transferId: transferId,
                         destination: "clipboard"
                     )
                     let path = res.path ?? "\(transferId)/\(entry.relativePath.isEmpty ? (res.name ?? entry.url.lastPathComponent) : entry.relativePath)"
                     if entry.isRoot || entry.relativePath.isEmpty || topLevelRoots.contains(entry.relativePath) {
-                        uploadedPaths.append(path)
+                        rootPathByIndex[index] = path
                     }
-                    if entries.count > 1 && (index + 1 == entries.count || (index + 1) % 5 == 0) {
+                    completedCount += 1
+                    if entries.count > 1 && (completedCount == entries.count || completedCount % 5 == 0) {
+                        let count = completedCount
                         await MainActor.run {
-                            self.onToast("正在上传 \(index + 1)/\(entries.count)…")
+                            self.onToast("正在上传 \(count)/\(entries.count)…")
                         }
                     }
                 }
 
+                // Upload files with bounded concurrency so small files avoid RTT serialization without saturating bandwidth.
+                let maxConcurrent = 3
+                let baseOffset = dirEntries.count
+                try await withThrowingTaskGroup(of: (Int, String?).self) { group in
+                    var nextIdx = 0
+                    let enqueue: (inout ThrowingTaskGroup<(Int, String?), Error>, Int) -> Void = { group, idx in
+                        let entry = fileEntries[idx]
+                        let isTopLevel = entry.isRoot || entry.relativePath.isEmpty || topLevelRoots.contains(entry.relativePath)
+                        group.addTask {
+                            try Task.checkCancellation()
+                            let res = try await api.uploadFile(
+                                url: entry.url,
+                                relativePath: entry.relativePath,
+                                isDirectory: false,
+                                transferId: transferId,
+                                destination: "clipboard"
+                            )
+                            let path = res.path ?? "\(transferId)/\(entry.relativePath.isEmpty ? (res.name ?? entry.url.lastPathComponent) : entry.relativePath)"
+                            return (baseOffset + idx, isTopLevel ? path : nil)
+                        }
+                    }
+                    while nextIdx < min(maxConcurrent, fileEntries.count) {
+                        enqueue(&group, nextIdx)
+                        nextIdx += 1
+                    }
+                    while let (orderIndex, rootPath) = try await group.next() {
+                        if let rootPath {
+                            rootPathByIndex[orderIndex] = rootPath
+                        }
+                        completedCount += 1
+                        if entries.count > 1 && (completedCount == entries.count || completedCount % 5 == 0) {
+                            let count = completedCount
+                            await MainActor.run {
+                                self.onToast("正在上传 \(count)/\(entries.count)…")
+                            }
+                        }
+                        if nextIdx < fileEntries.count {
+                            enqueue(&group, nextIdx)
+                            nextIdx += 1
+                        }
+                    }
+                }
+
+                let uploadedPaths = rootPathByIndex.keys.sorted().compactMap { rootPathByIndex[$0] }
                 guard !uploadedPaths.isEmpty else { return }
                 var payload: [String: Any] = ["files": uploadedPaths]
                 if let (x, y) = dropPoint {
@@ -435,21 +559,23 @@ final class NativeClipboardBridge {
                     }
                 }
             } catch {
-                await MainActor.run {
-                    self.onToast("上传失败：\(error.localizedDescription)")
+                if !Task.isCancelled {
+                    await MainActor.run {
+                        self.onToast("上传失败：\(error.localizedDescription)")
+                    }
                 }
             }
         }
     }
 
-    private struct UploadEntry {
+    private struct UploadEntry: Sendable {
         let url: URL
         let relativePath: String
         let isDirectory: Bool
         let isRoot: Bool
     }
 
-    private static func collectUploadEntries(from urls: [URL]) -> [UploadEntry] {
+    private nonisolated static func collectUploadEntries(from urls: [URL]) -> [UploadEntry] {
         let fm = FileManager.default
         var entries: [UploadEntry] = []
         for url in urls {

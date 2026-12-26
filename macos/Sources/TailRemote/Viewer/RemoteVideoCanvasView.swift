@@ -11,17 +11,21 @@ final class RemoteVideoCanvasView: NSView {
     private var videoSize: CGSize = .zero
     private var trackingArea: NSTrackingArea?
     private var currentCursorShape: String = "default"
-    private var isDraggingFiles = false
     private var lastHoverSentAt: TimeInterval = 0
+    private var pendingHover: (x: Double, y: Double, modifiers: Int)?
+    private var hoverFlushWorkItem: DispatchWorkItem?
     private var lastModifierFlags: NSEvent.ModifierFlags = []
+    private var activeMagnifyPoint: (x: Double, y: Double)?
+    private var pendingCommandKeyUps: [String] = []
 
     var onMouseMove: ((Double, Double, Int, Bool) -> Void)?
     var onMouseButton: ((Bool, Int, Double, Double, Int) -> Void)?
     var onScrollWheel: ((Double, Double, Bool, Double?, Double?, Int) -> Void)?
+    var onMagnify: ((NativeMagnifyPhase, Double, Double, Double) -> Void)?
     var onKey: ((Bool, String, Int, Bool) -> Void)?
-    var onModifiersChanged: ((Int) -> Void)?
     var onPasteShortcut: (() -> Void)?
     var onFirstFrame: (() -> Void)?
+    var onDecodeRecoveryNeeded: (() -> Void)?
     var onFilesDropped: (([URL], Double, Double) -> Void)?
     var onLocalMouseLocation: ((NSPoint?) -> Void)?
     var onCanvasClicked: (() -> Void)?
@@ -50,6 +54,9 @@ final class RemoteVideoCanvasView: NSView {
         frameObserver.onFirstFrame = { [weak self] in
             self?.onFirstFrame?()
         }
+        videoView.onDecodeRecoveryNeeded = { [weak self] in
+            self?.onDecodeRecoveryNeeded?()
+        }
 
         registerForDraggedTypes([.fileURL])
     }
@@ -69,6 +76,7 @@ final class RemoteVideoCanvasView: NSView {
     }
 
     func detachVideoTrack() {
+        cancelPendingHover()
         if let track = attachedTrack {
             track.remove(videoView)
             track.remove(frameObserver)
@@ -183,20 +191,48 @@ final class RemoteVideoCanvasView: NSView {
         NativeInputEncoder.modifierBits(from: event.cgEvent?.flags ?? [])
     }
 
+    func scheduleHoverRetry(x: Double, y: Double, modifiers: Int) {
+        pendingHover = (x, y, modifiers)
+        guard hoverFlushWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.hoverFlushWorkItem = nil
+            guard let hover = self.pendingHover else { return }
+            self.pendingHover = nil
+            self.lastHoverSentAt = ProcessInfo.processInfo.systemUptime
+            self.onMouseMove?(hover.x, hover.y, hover.modifiers, false)
+        }
+        hoverFlushWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.006, execute: work)
+    }
+
+    private func cancelPendingHover() {
+        hoverFlushWorkItem?.cancel()
+        hoverFlushWorkItem = nil
+        pendingHover = nil
+    }
+
     override func mouseMoved(with event: NSEvent) {
         onLocalMouseLocation?(convert(event.locationInWindow, from: nil))
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastHoverSentAt >= 0.002 else { return }
-        lastHoverSentAt = now
         guard let pt = normalizedPoint(for: event.locationInWindow) else { return }
-        onMouseMove?(pt.x, pt.y, modifiers(from: event), false)
+        let mods = modifiers(from: event)
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastHoverSentAt >= 0.002 else {
+            scheduleHoverRetry(x: pt.x, y: pt.y, modifiers: mods)
+            return
+        }
+        cancelPendingHover()
+        lastHoverSentAt = now
+        onMouseMove?(pt.x, pt.y, mods, false)
     }
 
     override func mouseExited(with event: NSEvent) {
+        cancelPendingHover()
         onLocalMouseLocation?(nil)
     }
 
     override func mouseDragged(with event: NSEvent) {
+        cancelPendingHover()
         guard let pt = normalizedPoint(for: event.locationInWindow) else { return }
         onMouseMove?(pt.x, pt.y, modifiers(from: event), true)
     }
@@ -210,6 +246,8 @@ final class RemoteVideoCanvasView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        cancelPendingHover()
+        cancelActiveMagnify()
         window?.makeFirstResponder(self)
         onCanvasClicked?()
         guard let pt = normalizedPoint(for: event.locationInWindow) else { return }
@@ -222,6 +260,8 @@ final class RemoteVideoCanvasView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        cancelPendingHover()
+        cancelActiveMagnify()
         window?.makeFirstResponder(self)
         guard let pt = normalizedPoint(for: event.locationInWindow) else { return }
         onMouseButton?(true, 2, pt.x, pt.y, modifiers(from: event))
@@ -233,6 +273,8 @@ final class RemoteVideoCanvasView: NSView {
     }
 
     override func otherMouseDown(with event: NSEvent) {
+        cancelPendingHover()
+        cancelActiveMagnify()
         window?.makeFirstResponder(self)
         guard let pt = normalizedPoint(for: event.locationInWindow) else { return }
         onMouseButton?(true, NativeInputEncoder.remoteButton(forAppKitButton: event.buttonNumber), pt.x, pt.y, modifiers(from: event))
@@ -244,6 +286,8 @@ final class RemoteVideoCanvasView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        cancelPendingHover()
+        cancelActiveMagnify()
         let pt = normalizedPoint(for: event.locationInWindow)
         let isPixel = event.hasPreciseScrollingDeltas
         // Host expects browser-style wheel delta (negative deltaY = scroll up).
@@ -252,9 +296,57 @@ final class RemoteVideoCanvasView: NSView {
         onScrollWheel?(dx, dy, isPixel, pt?.x, pt?.y, modifiers(from: event))
     }
 
+    override func magnify(with event: NSEvent) {
+        guard let pt = normalizedPoint(for: event.locationInWindow) ?? activeMagnifyPoint else { return }
+        let phase = event.phase
+        switch phase {
+        case .began, .changed, []:
+            if phase == .began {
+                cancelActiveMagnify()
+            }
+            let startsGesture = activeMagnifyPoint == nil
+            activeMagnifyPoint = pt
+            if startsGesture {
+                onMagnify?(.begin, pt.x, pt.y, 0)
+            }
+            let amount = Double(event.magnification)
+            if amount.isFinite && amount != 0 {
+                onMagnify?(.change, pt.x, pt.y, amount)
+            }
+        case .ended, .cancelled:
+            guard activeMagnifyPoint != nil else { return }
+            activeMagnifyPoint = pt
+            cancelActiveMagnify()
+        default:
+            return
+        }
+    }
+
+    func cancelActiveMagnify() {
+        guard let pt = activeMagnifyPoint else { return }
+        activeMagnifyPoint = nil
+        onMagnify?(.end, pt.x, pt.y, 0)
+    }
+
     // MARK: - Keyboard Events
 
+    private func recordPendingCommandKey(_ code: String) {
+        if !pendingCommandKeyUps.contains(code) {
+            pendingCommandKeyUps.append(code)
+        }
+    }
+
+    func releasePendingCommandKeys(modifiers: Int = 0) {
+        guard !pendingCommandKeyUps.isEmpty else { return }
+        let keys = pendingCommandKeyUps
+        pendingCommandKeyUps.removeAll()
+        for code in keys {
+            onKey?(false, code, modifiers, false)
+        }
+    }
+
     override func keyDown(with event: NSEvent) {
+        cancelActiveMagnify()
         let mods = modifiers(from: event)
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.keyCode == 0x09 && flags == .command {
@@ -262,18 +354,27 @@ final class RemoteVideoCanvasView: NSView {
             return
         }
         guard let code = NativeInputEncoder.domCode(for: CGKeyCode(event.keyCode)) else { return }
+        if flags.contains(.command) {
+            recordPendingCommandKey(code)
+        }
         onKey?(true, code, mods, event.isARepeat)
     }
 
     override func keyUp(with event: NSEvent) {
         guard let code = NativeInputEncoder.domCode(for: CGKeyCode(event.keyCode)) else { return }
+        pendingCommandKeyUps.removeAll { $0 == code }
         onKey?(false, code, modifiers(from: event), false)
     }
 
     override func flagsChanged(with event: NSEvent) {
         let newFlags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let releasedCommand = lastModifierFlags.contains(.command) && !newFlags.contains(.command)
         defer { lastModifierFlags = newFlags }
         let mods = modifiers(from: event)
+        if releasedCommand {
+            // AppKit suppresses keyUp events for keys pressed while Command was held.
+            releasePendingCommandKeys(modifiers: mods)
+        }
         if let code = NativeInputEncoder.domCode(for: CGKeyCode(event.keyCode)) {
             let isDown: Bool
             switch CGKeyCode(event.keyCode) {
@@ -291,7 +392,6 @@ final class RemoteVideoCanvasView: NSView {
                 onKey?(isDown, code, mods, false)
             }
         }
-        onModifiersChanged?(mods)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -305,6 +405,7 @@ final class RemoteVideoCanvasView: NSView {
             if event.keyCode == 0x08 && flags == .command {
                 // Cmd+C should go to the remote host immediately.
                 if let code = NativeInputEncoder.domCode(for: CGKeyCode(event.keyCode)) {
+                    recordPendingCommandKey(code)
                     onKey?(true, code, modifiers(from: event), event.isARepeat)
                     return true
                 }
@@ -313,6 +414,15 @@ final class RemoteVideoCanvasView: NSView {
                event.keyCode == 0x07 && flags == .command ||
                event.keyCode == 0x06 && (flags == .command || flags == [.command, .shift]) {
                 if let code = NativeInputEncoder.domCode(for: CGKeyCode(event.keyCode)) {
+                    recordPendingCommandKey(code)
+                    onKey?(true, code, modifiers(from: event), event.isARepeat)
+                    return true
+                }
+            }
+            if event.keyCode == 0x2F {
+                // Cmd+. is mapped by AppKit to cancelOperation (exit fullscreen); forward it to the remote host.
+                if let code = NativeInputEncoder.domCode(for: CGKeyCode(event.keyCode)) {
+                    recordPendingCommandKey(code)
                     onKey?(true, code, modifiers(from: event), event.isARepeat)
                     return true
                 }
@@ -325,18 +435,15 @@ final class RemoteVideoCanvasView: NSView {
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard !droppedFileURLs(from: sender).isEmpty else { return [] }
-        isDraggingFiles = true
         dropHighlightLayer.isHidden = false
         return .copy
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
-        isDraggingFiles = false
         dropHighlightLayer.isHidden = true
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        isDraggingFiles = false
         dropHighlightLayer.isHidden = true
         let urls = droppedFileURLs(from: sender)
         guard !urls.isEmpty else { return false }

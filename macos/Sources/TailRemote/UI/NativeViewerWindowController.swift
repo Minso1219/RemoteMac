@@ -14,11 +14,11 @@ final class NativeViewerManager: NSObject {
         peerID: String,
         peerName: String,
         url: URL,
-        onOpenExternalBrowser: @escaping (URL, String) -> Void
+        initialToken: String? = nil
     ) -> Bool {
         let key = peerID.isEmpty ? (url.host ?? url.absoluteString) : peerID
         if let viewer = viewers[key] {
-            viewer.update(peerName: peerName, url: url)
+            viewer.update(peerName: peerName, url: url, initialToken: initialToken)
             viewer.focus()
             return true
         }
@@ -26,7 +26,7 @@ final class NativeViewerManager: NSObject {
             peerID: key,
             peerName: peerName,
             url: url,
-            onOpenExternalBrowser: onOpenExternalBrowser,
+            initialToken: initialToken,
             onClose: { [weak self] in self?.viewers.removeValue(forKey: key) }
         )
         viewers[key] = viewer
@@ -214,7 +214,6 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private static let bitrateOptions: [BitrateOption] = [
-        BitrateOption(title: "自动（高清 40M）", mbps: 40),
         BitrateOption(title: "原画 40M", mbps: 40),
         BitrateOption(title: "超清 20M", mbps: 20),
         BitrateOption(title: "高清 12M", mbps: 12),
@@ -226,7 +225,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     private let peerID: String
     private var peerName: String
     private var currentURL: URL
-    private let onOpenExternalBrowser: (URL, String) -> Void
+    private var pendingAuthToken: String?
     private let onClose: () -> Void
 
     private let containerView = NSView()
@@ -285,12 +284,23 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     private var showHUD = true
     private var toolbarExpanded = false
     private var toolbarPinned = false
-    private var captureRequested = false
-    private var windowFullscreen = false
+    private var captureState = ViewerCaptureState()
     private var closing = false
     private var connectTask: Task<Void, Never>?
     private var toastHideTask: Task<Void, Never>?
+    private var sawFirstFrame = false
+    private var sentVideoReady = false
+    private var firstFrameWatchdogTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var disconnectDebounceTask: Task<Void, Never>?
+    private var reconnectAttempt = 0
+    private var reconnectWindowStart: TimeInterval?
+    private var reconnectSuppressed = false
     private let clientID = UUID().uuidString
+
+    private static let reconnectBackoffSeconds: [Double] = [0.3, 0.6, 1.2, 2.0, 3.5, 5.0]
+    private static let reconnectWindowSeconds: TimeInterval = 60.0
+    private static let disconnectDebounceSeconds: Double = 1.5
 
     private var currentDisplay: ViewerDisplayInfo? {
         if let currentDisplayID, let match = displays.first(where: { $0.id == currentDisplayID }) {
@@ -303,13 +313,13 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         peerID: String,
         peerName: String,
         url: URL,
-        onOpenExternalBrowser: @escaping (URL, String) -> Void,
+        initialToken: String? = nil,
         onClose: @escaping () -> Void
     ) {
         self.peerID = peerID
         self.peerName = peerName
         self.currentURL = url
-        self.onOpenExternalBrowser = onOpenExternalBrowser
+        self.pendingAuthToken = initialToken
         self.onClose = onClose
         self.api = ViewerAPIClient(baseURL: url)
 
@@ -327,6 +337,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         )
 
         clipboardBridge = makeClipboardBridge(for: url)
+        rtcClient.setAudioMuted(isMuted)
 
         configureWindow(window)
         configureBottomLeftHUD()
@@ -596,8 +607,8 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
             let packet = self.inputEncoder.encodeMouseMove(x: x, y: y, modifiers: mods)
             if isDrag {
                 self.rtcClient.sendReliableMove(packet)
-            } else {
-                self.rtcClient.sendMouseMove(packet)
+            } else if !self.rtcClient.sendMouseMove(packet) {
+                self.canvasView.scheduleHoverRetry(x: x, y: y, modifiers: mods)
             }
         }
         canvasView.onMouseButton = { [weak self] down, button, x, y, mods in
@@ -610,6 +621,11 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
             let packet = self.inputEncoder.encodeWheel(dx: dx, dy: dy, isPixel: isPixel, x: x, y: y, modifiers: mods)
             self.rtcClient.sendInput(packet)
         }
+        canvasView.onMagnify = { [weak self] phase, x, y, amount in
+            guard let self,
+                  let packet = self.inputEncoder.encodeMagnify(phase: phase, x: x, y: y, amount: amount) else { return }
+            self.rtcClient.sendInputText(packet)
+        }
         canvasView.onKey = { [weak self] down, code, mods, isRepeat in
             guard let self, let packet = self.inputEncoder.encodeKey(down: down, code: code, modifiers: mods, isRepeat: isRepeat) else { return }
             self.rtcClient.sendInput(packet)
@@ -618,7 +634,15 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
             self?.clipboardBridge.handleLocalPasteShortcut()
         }
         canvasView.onFirstFrame = { [weak self] in
-            self?.window?.makeFirstResponder(self?.canvasView)
+            guard let self else { return }
+            self.sawFirstFrame = true
+            self.firstFrameWatchdogTask?.cancel()
+            self.firstFrameWatchdogTask = nil
+            self.acknowledgeVideoReadyIfNeeded()
+            self.window?.makeFirstResponder(self.canvasView)
+        }
+        canvasView.onDecodeRecoveryNeeded = { [weak self] in
+            self?.requestRemoteKeyframe()
         }
         canvasView.onFilesDropped = { [weak self] urls, x, y in
             guard let self else { return }
@@ -652,11 +676,23 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
             guard let self, !self.closing else { return }
             switch state {
             case .connected:
+                self.cancelReconnectTimers()
+                self.reconnectAttempt = 0
+                self.reconnectWindowStart = nil
                 self.authOverlay.isHidden = true
                 self.hudDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-            case .failed, .disconnected:
+                self.refreshHUDText()
+                self.scheduleFirstFrameWatchdog()
+            case .disconnected:
+                self.hudDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+                self.hudLabel.stringValue = "Reconnecting…"
+                self.scheduleDisconnectDebounce()
+            case .failed:
                 self.hudDot.layer?.backgroundColor = NSColor.systemRed.cgColor
                 self.hudLabel.stringValue = "Reconnecting…"
+                self.disconnectDebounceTask?.cancel()
+                self.disconnectDebounceTask = nil
+                self.scheduleAutoReconnectIfAllowed(reason: "connection failed")
             default:
                 break
             }
@@ -666,8 +702,15 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
             self.latestStats = stats
             self.refreshHUDText()
         }
+        rtcClient.onDataChannelOpen = { [weak self] in
+            guard let self, !self.closing else { return }
+            self.acknowledgeVideoReadyIfNeeded()
+            if !self.sawFirstFrame {
+                self.scheduleFirstFrameWatchdog()
+            }
+        }
         rtcClient.onDataChannelMessage = { [weak self] raw in
-            self?.handleDataChannelJSON(raw)
+            self?.handleDataChannelMessage(raw)
         }
     }
 
@@ -734,24 +777,38 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         muteButton.contentTintColor = isMuted ? NSColor.white.withAlphaComponent(0.72) : .systemGreen
         muteButton.isActiveHighlight = !isMuted
 
-        captureButton.contentTintColor = captureRequested ? .systemBlue : NSColor(srgbRed: 244/255, green: 244/255, blue: 245/255, alpha: 0.92)
-        captureButton.isActiveHighlight = captureRequested
+        let captureDesired = captureState.isCaptureDesired
+        captureButton.contentTintColor = captureDesired ? .systemBlue : NSColor(srgbRed: 244/255, green: 244/255, blue: 245/255, alpha: 0.92)
+        captureButton.isActiveHighlight = captureDesired
 
         hudToggleButton.contentTintColor = showHUD ? .systemBlue : NSColor.white.withAlphaComponent(0.55)
         hudToggleButton.isActiveHighlight = showHUD
 
-        let fullscreenLabel = windowFullscreen ? "退出全屏" : "进入全屏"
+        let fullscreenLabel = captureState.isFullscreen ? "退出全屏" : "进入全屏"
         fullscreenButton.toolTip = fullscreenLabel
         fullscreenButton.image = NSImage(
-            systemSymbolName: windowFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+            systemSymbolName: captureState.isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
             accessibilityDescription: fullscreenLabel
         )?.withSymbolConfiguration(cfg)
     }
 
-    private func handleDataChannelJSON(_ raw: String) {
+    private func handleDataChannelMessage(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "session-replaced" {
+            handleSessionSuperseded(hudText: "Session Replaced", toast: "该连接已在其他窗口接管")
+            return
+        }
+        if trimmed == "direction-switched" {
+            handleSessionSuperseded(hudText: "Direction Switched", toast: "远端已切换连接方向，已停止自动重连")
+            return
+        }
         guard let data = raw.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = json["type"] as? String else {
+            return
+        }
+        if type == "direction-switched" {
+            handleSessionSuperseded(hudText: "Direction Switched", toast: "远端已切换连接方向，已停止自动重连")
             return
         }
         if type == "cursor-shape", let shape = json["cursor"] as? String {
@@ -760,6 +817,44 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
         }
         if type.hasPrefix("clipboard-") {
             clipboardBridge.handleRemoteMessage(json)
+        }
+    }
+
+    private func handleSessionSuperseded(hudText: String, toast: String) {
+        reconnectSuppressed = true
+        cancelReconnectTimers()
+        connectTask?.cancel()
+        connectTask = nil
+        firstFrameWatchdogTask?.cancel()
+        firstFrameWatchdogTask = nil
+        currentSessionID = nil
+        canvasView.detachVideoTrack()
+        rtcClient.close()
+        hudDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        hudLabel.stringValue = hudText
+        showToast(toast)
+    }
+
+    private func acknowledgeVideoReadyIfNeeded() {
+        guard sawFirstFrame, !sentVideoReady else { return }
+        if rtcClient.sendInputText(Data("video-ready".utf8)) {
+            sentVideoReady = true
+        }
+    }
+
+    private func requestRemoteKeyframe() {
+        _ = rtcClient.sendInputText(Data("request-keyframe".utf8))
+    }
+
+    private func scheduleFirstFrameWatchdog() {
+        firstFrameWatchdogTask?.cancel()
+        guard !sawFirstFrame else { return }
+        firstFrameWatchdogTask = Task { @MainActor [weak self] in
+            for delay in [1.5, 2.5] {
+                try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+                guard let self, !Task.isCancelled, !self.closing, !self.sawFirstFrame else { return }
+                self.requestRemoteKeyframe()
+            }
         }
     }
 
@@ -796,16 +891,25 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Public API
 
-    func update(peerName: String, url: URL) {
+    func update(peerName: String, url: URL, initialToken: String? = nil) {
         self.peerName = peerName
         window?.title = peerName
-        if currentURL != url {
-            currentURL = url
-            api = ViewerAPIClient(baseURL: url)
-            clipboardBridge.cancel()
-            hideToast()
-            clipboardBridge = makeClipboardBridge(for: url)
-            startConnectionFlow()
+        let urlChanged = currentURL != url
+        let tokenChanged = initialToken != nil && initialToken != pendingAuthToken
+        if let initialToken {
+            pendingAuthToken = initialToken
+        }
+        if urlChanged || tokenChanged {
+            if urlChanged {
+                let oldAPI = api
+                retireCurrentSession(using: oldAPI)
+                currentURL = url
+                api = ViewerAPIClient(baseURL: url)
+                clipboardBridge.cancel()
+                hideToast()
+                clipboardBridge = makeClipboardBridge(for: url)
+            }
+            startConnectionFlow(userInitiated: true)
         }
     }
 
@@ -819,8 +923,83 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Connection & Auth
 
-    private func startConnectionFlow(withToken tokenOverride: String? = nil) {
+    private func retireCurrentSession(using client: ViewerAPIClient) {
+        guard let sessionID = currentSessionID else { return }
+        currentSessionID = nil
+        Task {
+            await client.closeSession(sessionID: sessionID)
+        }
+    }
+
+    private func cancelReconnectTimers() {
+        disconnectDebounceTask?.cancel()
+        disconnectDebounceTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+    }
+
+    private func scheduleDisconnectDebounce() {
+        disconnectDebounceTask?.cancel()
+        disconnectDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(Self.disconnectDebounceSeconds * 1000)))
+            guard let self, !Task.isCancelled, !self.closing else { return }
+            self.scheduleAutoReconnectIfAllowed(reason: "disconnected")
+        }
+    }
+
+    private func scheduleAutoReconnectIfAllowed(reason: String) {
+        guard !closing, !reconnectSuppressed, reconnectTask == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let windowStart = reconnectWindowStart ?? now
+        reconnectWindowStart = windowStart
+        let elapsed = now - windowStart
+        guard elapsed < Self.reconnectWindowSeconds else {
+            reconnectWindowStart = nil
+            hudDot.layer?.backgroundColor = NSColor.systemRed.cgColor
+            hudLabel.stringValue = "Disconnected"
+            showToast("连接已断开（自动重连已超时）")
+            return
+        }
+        let delayIndex = min(reconnectAttempt, Self.reconnectBackoffSeconds.count - 1)
+        let delay = Self.reconnectBackoffSeconds[delayIndex]
+        reconnectAttempt += 1
+        hudDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        hudLabel.stringValue = "Reconnecting…"
+        reconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+            guard let self, !Task.isCancelled, !self.closing, !self.reconnectSuppressed else { return }
+            self.reconnectTask = nil
+            self.startConnectionFlow(userInitiated: false)
+        }
+    }
+
+    private func shouldSuppressAutoReconnect(for error: Error) -> Bool {
+        if let apiError = error as? ViewerAPIError {
+            switch apiError {
+            case .unauthorized, .rateLimited:
+                return true
+            case .httpError(let status, _):
+                return (400..<500).contains(status)
+            case .invalidURL, .network:
+                return false
+            }
+        }
+        return false
+    }
+
+    private func startConnectionFlow(withToken tokenOverride: String? = nil, userInitiated: Bool = true) {
         connectTask?.cancel()
+        cancelReconnectTimers()
+        firstFrameWatchdogTask?.cancel()
+        firstFrameWatchdogTask = nil
+        if userInitiated {
+            reconnectSuppressed = false
+            reconnectAttempt = 0
+            reconnectWindowStart = nil
+        }
+        sawFirstFrame = false
+        sentVideoReady = false
+        retireCurrentSession(using: api)
         authOverlay.isHidden = true
         authErrorLabel.stringValue = ""
         hudDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
@@ -833,17 +1012,22 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
                     let parsed = ViewerPasscodeParser.extractPasscode(from: tokenOverride)
                     try await self.api.authenticate(rawInput: parsed)
                     LANTokenStore.shared.setToken(parsed, for: self.peerID)
-                } else if let urlToken = Self.extractURLToken(self.currentURL) {
-                    try? await self.api.authenticate(rawInput: urlToken)
-                    LANTokenStore.shared.setToken(urlToken, for: self.peerID)
+                    self.pendingAuthToken = nil
                 }
 
                 let status: ViewerHostStatus
                 do {
                     status = try await self.api.fetchStatus()
                 } catch ViewerAPIError.unauthorized {
-                    if let saved = LANTokenStore.shared.token(for: self.peerID), !saved.isEmpty {
+                    let candidate = self.pendingAuthToken ?? Self.extractURLToken(self.currentURL)
+                    if let candidate, !candidate.isEmpty,
+                       (try? await self.api.authenticate(rawInput: candidate)) != nil {
+                        LANTokenStore.shared.setToken(candidate, for: self.peerID)
+                        self.pendingAuthToken = nil
+                        status = try await self.api.fetchStatus()
+                    } else if let saved = LANTokenStore.shared.token(for: self.peerID), !saved.isEmpty {
                         try await self.api.authenticate(rawInput: saved)
+                        self.pendingAuthToken = nil
                         status = try await self.api.fetchStatus()
                     } else {
                         throw ViewerAPIError.unauthorized
@@ -891,6 +1075,8 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
             } catch ViewerAPIError.unauthorized {
                 if Task.isCancelled { return }
                 await MainActor.run {
+                    self.reconnectSuppressed = true
+                    self.cancelReconnectTimers()
                     self.authOverlay.isHidden = false
                     self.authErrorLabel.stringValue = tokenOverride == nil ? "" : "口令错误，请重试"
                     self.window?.makeFirstResponder(self.authField)
@@ -900,9 +1086,20 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
             } catch {
                 if Task.isCancelled { return }
                 await MainActor.run {
-                    self.hudDot.layer?.backgroundColor = NSColor.systemRed.cgColor
-                    self.hudLabel.stringValue = "Disconnected"
-                    self.showToast("连接失败：\(error.localizedDescription)")
+                    if self.shouldSuppressAutoReconnect(for: error) {
+                        self.reconnectSuppressed = true
+                        self.cancelReconnectTimers()
+                        self.hudDot.layer?.backgroundColor = NSColor.systemRed.cgColor
+                        self.hudLabel.stringValue = "Disconnected"
+                        self.showToast("连接失败：\(error.localizedDescription)")
+                    } else {
+                        self.hudDot.layer?.backgroundColor = NSColor.systemRed.cgColor
+                        self.hudLabel.stringValue = "Reconnecting…"
+                        if userInitiated {
+                            self.showToast("连接失败：\(error.localizedDescription)")
+                        }
+                        self.scheduleAutoReconnectIfAllowed(reason: error.localizedDescription)
+                    }
                 }
             }
         }
@@ -1093,6 +1290,9 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
                     maxBitrateMbps: bitrateMbps,
                     fps: self.selectedFPS
                 )
+                await MainActor.run {
+                    self.requestRemoteKeyframe()
+                }
                 if let refreshed = try? await self.api.fetchStatus() {
                     await MainActor.run {
                         self.hostStatus = refreshed
@@ -1207,6 +1407,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
                 maxBitrateMbps: Self.bitrateOptions[selectedBitrateIndex].mbps,
                 fps: selectedFPS
             )
+            requestRemoteKeyframe()
         }
     }
 
@@ -1356,7 +1557,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func submitAuthAction() {
-        startConnectionFlow(withToken: authField.stringValue)
+        startConnectionFlow(withToken: authField.stringValue, userInitiated: true)
     }
 
     @objc private func toggleCaptureAction() {
@@ -1364,9 +1565,9 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func toggleCapture() {
-        captureRequested.toggle()
-        if captureRequested && !ensureAccessibilityPermission() {
-            captureRequested = false
+        captureState.toggleCapture()
+        if captureState.isCaptureDesired && !ensureAccessibilityPermission() {
+            captureState.toggleCapture()
         }
         refreshToolbarButtonAppearances()
         updateCaptureState()
@@ -1374,7 +1575,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func toggleMuteAction() {
         isMuted.toggle()
-        NativeRTCClient.sharedAudioDevice.isMuted = isMuted
+        rtcClient.setAudioMuted(isMuted)
         refreshToolbarButtonAppearances()
         if !isMuted && !audioEnabled, let sessionID = currentSessionID {
             audioEnabled = true
@@ -1388,7 +1589,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
                     await MainActor.run {
                         self.audioEnabled = false
                         self.isMuted = true
-                        NativeRTCClient.sharedAudioDevice.isMuted = true
+                        self.rtcClient.setAudioMuted(true)
                         self.refreshToolbarButtonAppearances()
                         self.showToast("音频开启失败：\(error.localizedDescription)")
                     }
@@ -1416,7 +1617,7 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func reconnectAction() {
-        startConnectionFlow()
+        startConnectionFlow(userInitiated: true)
     }
 
     // MARK: - Shortcut Capture & Focus
@@ -1433,9 +1634,10 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func updateCaptureState() {
-        let active = (captureRequested || windowFullscreen) && viewerHasFocus && AXIsProcessTrusted()
-        interceptor.isCaptureActive = active
-        if active {
+        let trusted = AXIsProcessTrusted()
+        let shouldRunTap = captureState.shouldRunEventTap(viewerHasFocus: viewerHasFocus, isAccessibilityTrusted: trusted)
+        interceptor.isCaptureActive = captureState.shouldInterceptShortcuts(viewerHasFocus: viewerHasFocus, isAccessibilityTrusted: trusted)
+        if shouldRunTap {
             _ = interceptor.start()
         } else {
             interceptor.stop()
@@ -1452,14 +1654,14 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
-        windowFullscreen = true
+        captureState.setFullscreen(true)
         window?.makeFirstResponder(canvasView)
         refreshToolbarButtonAppearances()
         updateCaptureState()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
-        windowFullscreen = false
+        captureState.setFullscreen(false)
         window?.makeFirstResponder(canvasView)
         refreshToolbarButtonAppearances()
         updateCaptureState()
@@ -1470,16 +1672,25 @@ final class NativeViewerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        canvasView.cancelActiveMagnify()
+        canvasView.releasePendingCommandKeys()
         releaseModifierKeys()
         updateCaptureState()
     }
 
     func windowWillClose(_ notification: Notification) {
-        windowFullscreen = false
+        captureState.setFullscreen(false)
         closing = true
+        reconnectSuppressed = true
         connectTask?.cancel()
+        cancelReconnectTimers()
+        firstFrameWatchdogTask?.cancel()
+        firstFrameWatchdogTask = nil
+        retireCurrentSession(using: api)
         hideToast()
         clipboardBridge.cancel()
+        canvasView.cancelActiveMagnify()
+        canvasView.releasePendingCommandKeys()
         interceptor.stop()
         canvasView.detachVideoTrack()
         rtcClient.close()

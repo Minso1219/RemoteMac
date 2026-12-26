@@ -13,6 +13,7 @@ final class PlatformTransfer {
     }
 
     nonisolated static let maxClipboardTextBytes = 2 * 1024 * 1024
+    nonisolated static let minimumFreeDiskBytes: Int64 = 1024 * 1024 * 1024
     nonisolated static let maxRelativePathDepth = 32
     nonisolated static let maxRelativePathBytes = 1024
     nonisolated static let maxSegmentBytes = 255
@@ -531,6 +532,9 @@ final class PlatformTransfer {
                 releaseLease?()
                 return (targetDir, nil, dirSegments.joined(separator: "/"), nil)
             }
+            guard Self.hasSufficientFreeSpace(at: targetDir) else {
+                throw PlatformError("Not enough free disk space on host.", status: 507)
+            }
             let (url, handle) = try Self.createExclusiveFile(in: targetDir, filename: leafName)
             let storedPath = (dirSegments + [url.lastPathComponent]).joined(separator: "/")
             return (url, handle, storedPath, releaseLease)
@@ -723,6 +727,27 @@ final class PlatformTransfer {
             return "file-\(Int(Date().timeIntervalSince1970))"
         }
         return base
+    }
+
+    nonisolated static func hasSufficientFreeSpace(
+        at directory: URL,
+        additionalBytes: Int64 = 0,
+        minFreeBytes: Int64 = minimumFreeDiskBytes
+    ) -> Bool {
+        let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
+        guard let values = try? directory.resourceValues(forKeys: keys) else { return true }
+        let available: Int64?
+        if let important = values.volumeAvailableCapacityForImportantUsage {
+            available = important
+        } else if let basic = values.volumeAvailableCapacity {
+            available = Int64(basic)
+        } else {
+            available = nil
+        }
+        guard let available else { return true }
+        let (needed, overflow) = max(0, additionalBytes).addingReportingOverflow(max(0, minFreeBytes))
+        if overflow { return false }
+        return available >= needed
     }
 
     private nonisolated static func createExclusiveFile(in directory: URL, filename: String) throws -> (url: URL, handle: FileHandle) {

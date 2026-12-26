@@ -208,26 +208,27 @@ extension MediaEngine {
         return hash
     }
 
+    private static let knownSystemCursors: [(cursor: NSCursor, shape: String)] = [
+        (.arrow, "default"),
+        (.iBeam, "text"),
+        (.iBeamCursorForVerticalLayout, "text"),
+        (.pointingHand, "pointer"),
+        (.openHand, "grab"),
+        (.closedHand, "grabbing"),
+        (.resizeLeftRight, "ew-resize"),
+        (.resizeLeft, "ew-resize"),
+        (.resizeRight, "ew-resize"),
+        (.resizeUpDown, "ns-resize"),
+        (.resizeUp, "ns-resize"),
+        (.resizeDown, "ns-resize"),
+        (.crosshair, "crosshair"),
+        (.operationNotAllowed, "not-allowed"),
+    ]
+
     private static let knownCursorShapes: [UInt64: String] = {
-        let pairs: [(NSCursor, String)] = [
-            (.arrow, "default"),
-            (.iBeam, "text"),
-            (.iBeamCursorForVerticalLayout, "text"),
-            (.pointingHand, "pointer"),
-            (.openHand, "grab"),
-            (.closedHand, "grabbing"),
-            (.resizeLeftRight, "ew-resize"),
-            (.resizeLeft, "ew-resize"),
-            (.resizeRight, "ew-resize"),
-            (.resizeUpDown, "ns-resize"),
-            (.resizeUp, "ns-resize"),
-            (.resizeDown, "ns-resize"),
-            (.crosshair, "crosshair"),
-            (.operationNotAllowed, "not-allowed"),
-        ]
         var table: [UInt64: String] = [:]
-        table.reserveCapacity(pairs.count)
-        for (cursor, name) in pairs {
+        table.reserveCapacity(knownSystemCursors.count)
+        for (cursor, name) in knownSystemCursors {
             guard let fingerprint = cursorFingerprint(cursor) else { continue }
             if table[fingerprint] == nil {
                 table[fingerprint] = name
@@ -237,6 +238,13 @@ extension MediaEngine {
     }()
 
     static func cursorShape(for cursor: NSCursor) -> String {
+        let image = cursor.image
+        let hotSpot = cursor.hotSpot
+        for entry in knownSystemCursors {
+            if cursor === entry.cursor || (image === entry.cursor.image && hotSpot == entry.cursor.hotSpot) {
+                return entry.shape
+            }
+        }
         guard let fingerprint = cursorFingerprint(cursor) else { return "default" }
         return knownCursorShapes[fingerprint] ?? "default"
     }

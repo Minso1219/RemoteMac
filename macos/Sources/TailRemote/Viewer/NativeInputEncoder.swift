@@ -10,7 +10,13 @@ enum NativeInputOpcode {
     static let keyUp: UInt8 = 0x06
 }
 
-/// Encodes native macOS mouse/keyboard events into the exact binary wire format used by web/input-sender.js.
+enum NativeMagnifyPhase: String {
+    case begin
+    case change
+    case end
+}
+
+/// Encodes native macOS input events in the same wire formats as the web viewer.
 final class NativeInputEncoder {
     private var pointerSeq: UInt32 = 0
 
@@ -75,6 +81,17 @@ final class NativeInputEncoder {
         withUnsafeBytes(of: fdx) { data.replaceSubrange(7..<11, with: $0) }
         withUnsafeBytes(of: fdy) { data.replaceSubrange(11..<15, with: $0) }
         return data
+    }
+
+    func encodeMagnify(phase: NativeMagnifyPhase, x: Double, y: Double, amount: Double) -> Data? {
+        guard x.isFinite, y.isFinite, amount.isFinite else { return nil }
+        return try? JSONSerialization.data(withJSONObject: [
+            "type": "magnify",
+            "phase": phase.rawValue,
+            "x": max(0.0, min(1.0, x)),
+            "y": max(0.0, min(1.0, y)),
+            "amount": phase == .change ? amount : 0.0
+        ])
     }
 
     func encodeKey(down: Bool, code: String, modifiers: Int, isRepeat: Bool) -> Data? {

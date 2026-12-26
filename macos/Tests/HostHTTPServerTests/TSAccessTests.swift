@@ -617,6 +617,35 @@ final class TSAccessTests: XCTestCase {
         XCTAssertEqual(attempts, 2)
     }
 
+    @MainActor
+    func testTailnetRecoveryStopsWhenShouldContinueIsFalse() async {
+        var attempts = 0
+        var shouldContinue = true
+        let controller = TailnetRecoveryController(
+            wakeDelay: .milliseconds(1),
+            networkDebounceDelay: .milliseconds(1),
+            fastRetryInterval: .milliseconds(1),
+            fastRetryCount: 2,
+            slowRetryInterval: .milliseconds(5),
+            sync: {
+                attempts += 1
+                shouldContinue = false
+                return false
+            },
+            sleep: { _ in },
+            shouldContinueRecovery: { shouldContinue }
+        )
+
+        _ = await controller.performSync()
+        XCTAssertFalse(controller.isRecovering)
+        XCTAssertEqual(attempts, 1)
+
+        controller.handleWake()
+        controller.handleNetworkSatisfied(isConnected: false)
+        XCTAssertFalse(controller.isRecovering)
+        XCTAssertEqual(attempts, 1)
+    }
+
     private func decodeServeJSON(_ json: String) throws -> [String: Any] {
         try JSONObject.decode(Data(json.utf8))
     }

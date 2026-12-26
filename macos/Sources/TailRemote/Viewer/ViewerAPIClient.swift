@@ -135,6 +135,7 @@ final class ViewerAPIClient: @unchecked Sendable {
     let baseURL: URL
     let origin: String
     private let session: URLSession
+    private let transferSession: URLSession
     private let cookieStorage: HTTPCookieStorage
 
     init(baseURL: URL) {
@@ -156,6 +157,20 @@ final class ViewerAPIClient: @unchecked Sendable {
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 120
         self.session = URLSession(configuration: config)
+
+        let transferConfig = URLSessionConfiguration.default
+        transferConfig.connectionProxyDictionary = [:]
+        transferConfig.httpCookieStorage = storage
+        transferConfig.httpShouldSetCookies = true
+        transferConfig.httpCookieAcceptPolicy = .always
+        transferConfig.timeoutIntervalForRequest = 60
+        transferConfig.timeoutIntervalForResource = 0
+        self.transferSession = URLSession(configuration: transferConfig)
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
+        transferSession.finishTasksAndInvalidate()
     }
 
     func fetchStatus() async throws -> ViewerHostStatus {
@@ -269,6 +284,11 @@ final class ViewerAPIClient: @unchecked Sendable {
         _ = try await send(path: "/api/displays/\(encodePathSegment(displayId))", method: "DELETE", body: nil)
     }
 
+    func closeSession(sessionID: String) async {
+        let encodedID = encodePathSegment(sessionID)
+        _ = try? await send(path: "/api/sessions/\(encodedID)", method: "DELETE", body: nil)
+    }
+
     func restoreDisplayMode(displayId: String) async throws -> ViewerDisplayInfo {
         let encodedID = encodePathSegment(displayId)
         let body = try JSONSerialization.data(withJSONObject: ["restore": true])
@@ -329,9 +349,9 @@ final class ViewerAPIClient: @unchecked Sendable {
         let data: Data
         let response: URLResponse
         if isDirectory {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await transferSession.data(for: request)
         } else {
-            (data, response) = try await session.upload(for: request, fromFile: url)
+            (data, response) = try await transferSession.upload(for: request, fromFile: url)
         }
         try validate(response: response, data: data)
         if let decoded = try? JSONDecoder().decode(UploadedFileInfo.self, from: data) {
@@ -339,6 +359,30 @@ final class ViewerAPIClient: @unchecked Sendable {
         }
         let fallbackPath = relativePath.isEmpty ? "\(transferId)/\(leafName)" : "\(transferId)/\(relativePath)"
         return UploadedFileInfo(name: leafName, path: fallbackPath)
+    }
+
+    func uploadData(
+        _ payload: Data,
+        filename: String,
+        transferId: String,
+        destination: String = "clipboard"
+    ) async throws -> UploadedFileInfo {
+        guard let targetURL = makeURL(path: "/api/files/upload") else {
+            throw ViewerAPIError.invalidURL
+        }
+        var request = URLRequest(url: targetURL)
+        request.httpMethod = "POST"
+        request.setValue(origin, forHTTPHeaderField: "Origin")
+        request.setValue(encodeHeaderValue(filename), forHTTPHeaderField: "X-Filename")
+        request.setValue(transferId, forHTTPHeaderField: "X-Transfer-Id")
+        request.setValue(destination, forHTTPHeaderField: "X-Destination")
+
+        let (data, response) = try await transferSession.upload(for: request, from: payload)
+        try validate(response: response, data: data)
+        if let decoded = try? JSONDecoder().decode(UploadedFileInfo.self, from: data) {
+            return decoded
+        }
+        return UploadedFileInfo(name: filename, path: "\(transferId)/\(filename)")
     }
 
     func downloadFile(token: String, to destinationURL: URL) async throws {
@@ -350,7 +394,7 @@ final class ViewerAPIClient: @unchecked Sendable {
         guard let targetURL = components.url else {
             throw ViewerAPIError.invalidURL
         }
-        let (tempURL, response) = try await session.download(from: targetURL)
+        let (tempURL, response) = try await transferSession.download(from: targetURL)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             try? FileManager.default.removeItem(at: tempURL)
             throw mapHTTPError(http: http, data: Data())

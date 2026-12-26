@@ -111,6 +111,16 @@ final class SampleBufferVideoViewTests: XCTestCase {
         wait(for: [decoded], timeout: 5)
     }
 
+    func testNativeHEVCDecoderRequestsKeyframeWithoutParameterSets() {
+        let decoder = NativeVideoToolboxHEVCDecoder()
+        defer { _ = decoder.release() }
+        let encoded = RTCEncodedImage()
+        // Annex-B start code + HEVC TRAIL_R (NAL type 1) payload without VPS/SPS/PPS
+        encoded.buffer = Data([0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xAA, 0xBB])
+        encoded.timeStamp = 90_000
+        XCTAssertEqual(decoder.decode(encoded, missingFrames: false, codecSpecificInfo: nil, renderTimeMs: 0), -1)
+    }
+
     private func makePixelBuffer(width: Int, height: Int, format: OSType) throws -> CVPixelBuffer {
         var buffer: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(nil, width, height, format, nil, &buffer), kCVReturnSuccess)

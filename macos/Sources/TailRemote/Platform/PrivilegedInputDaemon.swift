@@ -244,12 +244,22 @@ final class PrivilegedInputClient: @unchecked Sendable {
     }
 
     private func sendBytesLocked(_ line: String) -> Bool {
-        guard let bytes = line.data(using: .utf8) else { return false }
-        let sent = bytes.withUnsafeBytes { raw -> Int in
-            guard let base = raw.baseAddress else { return -1 }
-            return Darwin.send(fd, base, bytes.count, MSG_NOSIGNAL_COMPAT)
+        guard let bytes = line.data(using: .utf8), !bytes.isEmpty else { return false }
+        return bytes.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var totalSent = 0
+            while totalSent < bytes.count {
+                let sent = Darwin.send(fd, base.advanced(by: totalSent), bytes.count - totalSent, MSG_NOSIGNAL_COMPAT)
+                if sent > 0 {
+                    totalSent += sent
+                } else if sent < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
         }
-        return sent == bytes.count
     }
 
     private func sendLine(_ line: String, connectIfNeeded: Bool = true) -> Bool {

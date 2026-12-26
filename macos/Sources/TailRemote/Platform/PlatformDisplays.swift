@@ -482,6 +482,13 @@ final class PlatformDisplays {
         }
     }
 
+    func restoreForTermination() {
+        if activeVirtualDisplayID != nil, isVirtualMirrored {
+            try? removeVirtual()
+        }
+        restorePhysicalModes()
+    }
+
     func restoreMatchedModes() async {
         while configuringVirtual {
             do { try await Task.sleep(for: .milliseconds(50)) }

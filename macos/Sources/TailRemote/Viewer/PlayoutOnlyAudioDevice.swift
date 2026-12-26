@@ -1,11 +1,17 @@
 import AudioToolbox
 import Foundation
+import os
 import RTCAudioDeviceSupport
 import WebRTC
 
 /// Playout-only RTCAudioDevice backed by CoreAudio DefaultOutput AudioUnit.
 /// Never touches recording hardware, so macOS will not prompt for Microphone permission.
 final class PlayoutOnlyAudioDevice: NSObject, RTCAudioDevice {
+    private struct RenderState {
+        var playoutBlock: RTCAudioDeviceGetPlayoutDataBlock?
+        var isMuted = false
+    }
+
     let deviceInputSampleRate = 48_000.0
     let deviceOutputSampleRate = 48_000.0
     let inputNumberOfChannels = 2
@@ -15,32 +21,36 @@ final class PlayoutOnlyAudioDevice: NSObject, RTCAudioDevice {
     let inputLatency = 0.0
     let outputLatency = 0.0
 
-    private let lock = NSLock()
+    private let lifecycleLock = NSLock()
+    private let renderState = OSAllocatedUnfairLock(uncheckedState: RenderState())
     private var delegate: RTCAudioDeviceDelegate?
     private var audioUnit: AudioUnit?
     private var _isPlayoutInitialized = false
     private var _isPlaying = false
-    private var _isMuted = true
 
-    var isMuted: Bool {
-        get { lock.withLock { _isMuted } }
-        set { lock.withLock { _isMuted = newValue } }
+    deinit {
+        _ = terminateDevice()
     }
 
-    var isInitialized: Bool { lock.withLock { delegate != nil } }
-    var isPlayoutInitialized: Bool { lock.withLock { _isPlayoutInitialized } }
+    var isMuted: Bool {
+        get { renderState.withLockUnchecked { $0.isMuted } }
+        set { renderState.withLockUnchecked { $0.isMuted = newValue } }
+    }
+
+    var isInitialized: Bool { lifecycleLock.withLock { delegate != nil } }
+    var isPlayoutInitialized: Bool { lifecycleLock.withLock { _isPlayoutInitialized } }
     var isRecordingInitialized: Bool { false }
-    var isPlaying: Bool { lock.withLock { _isPlaying } }
+    var isPlaying: Bool { lifecycleLock.withLock { _isPlaying } }
     var isRecording: Bool { false }
 
     func initialize(with delegate: RTCAudioDeviceDelegate) -> Bool {
-        lock.withLock { self.delegate = delegate }
+        lifecycleLock.withLock { self.delegate = delegate }
         return true
     }
 
     func terminateDevice() -> Bool {
         _ = stopPlayout()
-        lock.withLock {
+        lifecycleLock.withLock {
             if let unit = audioUnit {
                 AudioUnitUninitialize(unit)
                 AudioComponentInstanceDispose(unit)
@@ -49,12 +59,17 @@ final class PlayoutOnlyAudioDevice: NSObject, RTCAudioDevice {
             _isPlayoutInitialized = false
             delegate = nil
         }
+        renderState.withLockUnchecked { $0.playoutBlock = nil }
         return true
     }
 
     func initializePlayout() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return initializePlayoutLocked()
+    }
+
+    private func initializePlayoutLocked() -> Bool {
         if _isPlayoutInitialized { return true }
         guard delegate != nil else { return false }
 
@@ -122,38 +137,34 @@ final class PlayoutOnlyAudioDevice: NSObject, RTCAudioDevice {
     func initializeRecording() -> Bool { false }
 
     func startPlayout() -> Bool {
-        lock.lock()
-        let needsInit = !_isPlayoutInitialized
-        lock.unlock()
-        if needsInit && !initializePlayout() { return false }
-
-        lock.lock()
-        guard let unit = audioUnit else {
-            lock.unlock()
-            return false
-        }
-        if _isPlaying {
-            lock.unlock()
-            return true
-        }
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        if !_isPlayoutInitialized && !initializePlayoutLocked() { return false }
+        guard let unit = audioUnit else { return false }
+        if _isPlaying { return true }
+        let block = delegate?.getPlayoutData
+        renderState.withLockUnchecked { $0.playoutBlock = block }
         let status = AudioOutputUnitStart(unit)
         if status == noErr {
             _isPlaying = true
+        } else {
+            renderState.withLockUnchecked { $0.playoutBlock = nil }
         }
-        lock.unlock()
         return status == noErr
     }
 
     func stopPlayout() -> Bool {
-        lock.lock()
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         guard let unit = audioUnit, _isPlaying else {
             _isPlaying = false
-            lock.unlock()
+            renderState.withLockUnchecked { $0.playoutBlock = nil }
             return true
         }
+        // Do not hold renderState while CoreAudio waits for any in-flight render callback.
         let status = AudioOutputUnitStop(unit)
         _isPlaying = false
-        lock.unlock()
+        renderState.withLockUnchecked { $0.playoutBlock = nil }
         return status == noErr
     }
 
@@ -163,12 +174,14 @@ final class PlayoutOnlyAudioDevice: NSObject, RTCAudioDevice {
     private static let renderCallback: AURenderCallback = { refCon, actionFlags, timeStamp, busNumber, frameCount, ioData in
         guard let ioData else { return noErr }
         let device = Unmanaged<PlayoutOnlyAudioDevice>.fromOpaque(refCon).takeUnretainedValue()
-        let (delegate, muted) = device.lock.withLock { (device.delegate, device._isMuted) }
-        guard let delegate else {
+        let snapshot = device.renderState.withLockIfAvailableUnchecked { state -> (RTCAudioDeviceGetPlayoutDataBlock?, Bool) in
+            (state.playoutBlock, state.isMuted)
+        }
+        guard let (playoutBlock, muted) = snapshot, let playoutBlock else {
             PlayoutOnlyAudioDevice.silence(ioData)
             return noErr
         }
-        let status = delegate.getPlayoutData(actionFlags, timeStamp, Int(busNumber), frameCount, ioData)
+        let status = playoutBlock(actionFlags, timeStamp, Int(busNumber), frameCount, ioData)
         if status != noErr || muted {
             PlayoutOnlyAudioDevice.silence(ioData)
         }

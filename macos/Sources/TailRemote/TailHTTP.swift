@@ -98,6 +98,14 @@ struct HTTPRequest: Sendable {
         try await connection.nextBodyChunk()
     }
 
+    func cachedTrustedTailscaleProxy() -> Bool? {
+        connection.cachedTrustedTailscaleProxy()
+    }
+
+    func cacheTrustedTailscaleProxy(_ value: Bool) {
+        connection.cacheTrustedTailscaleProxy(value)
+    }
+
     func readBodyData(maxBytes: Int) async throws -> Data {
         if let count = contentLength, count > maxBytes { throw HTTPBodyError.payloadTooLarge }
         var data = Data()
@@ -116,9 +124,8 @@ enum HTTPBodyError: Error {
 enum HTTPFileIO {
     private static let queue = DispatchQueue(label: "com.reddawn.tailremote.http.fileio", qos: .utility, attributes: .concurrent)
 
-    @inline(never)
-    private static func runErased(_ operation: @escaping @Sendable () throws -> any Sendable) async throws -> any Sendable {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<any Sendable, Error>) in
+    static func run<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
             queue.async {
                 do {
                     continuation.resume(returning: try operation())
@@ -127,10 +134,6 @@ enum HTTPFileIO {
                 }
             }
         }
-    }
-
-    static func run<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
-        try await runErased { try operation() } as! T
     }
 }
 
@@ -156,7 +159,13 @@ actor TailHTTPServer {
     private let port: UInt16
     private let reuse: Bool
     private let timeout: TimeInterval
+    private let headerTimeout: TimeInterval
+    private let maxConnections: Int
     private let pacer: HTTPTransferPacer
+    private let connectionQueues: [DispatchQueue] = (0..<4).map {
+        DispatchQueue(label: "TailRemote.TailHTTPConnection.\($0)", qos: .userInitiated)
+    }
+    private var nextQueueIndex = 0
     private var listener: NWListener?
     private var startup: Result<Void, Error>?
     private var waiters: [CheckedContinuation<Void, Error>] = []
@@ -167,8 +176,22 @@ actor TailHTTPServer {
     private var transfers: [UUID: Task<Void, Never>] = [:]
     private(set) var listeningPort: UInt16?
 
-    init(host: String, port: UInt16, reuse: Bool = false, timeout: TimeInterval = 300, pacer: HTTPTransferPacer = .shared) {
-        self.host = host; self.port = port; self.reuse = reuse; self.timeout = timeout; self.pacer = pacer
+    init(
+        host: String,
+        port: UInt16,
+        reuse: Bool = false,
+        timeout: TimeInterval = 300,
+        headerTimeout: TimeInterval = 15,
+        maxConnections: Int = 64,
+        pacer: HTTPTransferPacer = .shared
+    ) {
+        self.host = host
+        self.port = port
+        self.reuse = reuse
+        self.timeout = timeout
+        self.headerTimeout = headerTimeout
+        self.maxConnections = max(1, maxConnections)
+        self.pacer = pacer
     }
     func waitUntilListening() async throws {
         if let startup { return try startup.get() }
@@ -227,13 +250,14 @@ actor TailHTTPServer {
         }
     }
     private func accept(_ connection: NWConnection, handler: @escaping Handler) {
-        guard !stopping else { connection.cancel(); return }
+        guard !stopping, connections.count < maxConnections else { connection.cancel(); return }
         let id = UUID()
         connections[id] = connection
-        let queue = DispatchQueue(label: "TailRemote.TailHTTPConnection", qos: .userInitiated)
+        let queue = connectionQueues[nextQueueIndex]
+        nextQueueIndex = (nextQueueIndex + 1) % connectionQueues.count
         connection.start(queue: queue)
         transfers[id] = Task {
-            await TailHTTPConnection(connection, queue: queue, timeout: timeout, pacer: pacer).serve(handler)
+            await TailHTTPConnection(connection, queue: queue, timeout: timeout, headerTimeout: headerTimeout, pacer: pacer).serve(handler)
             self.finished(id)
         }
     }
@@ -264,8 +288,10 @@ final class TailHTTPConnection: @unchecked Sendable {
 
     private let connection: NWConnection
     private let timeout: TimeInterval
+    private let headerTimeout: TimeInterval
     private let pacer: HTTPTransferPacer
     private let timer: DispatchSourceTimer
+    private let trustedProxyCache = OSAllocatedUnfairLock<Bool?>(initialState: nil)
     private var buffer = Data()
     private var eof = false
     private var remaining = 0
@@ -276,17 +302,34 @@ final class TailHTTPConnection: @unchecked Sendable {
     private var expectContinue = false
     struct FramingError: Error { let status: Int }
 
-    init(_ connection: NWConnection, queue: DispatchQueue, timeout: TimeInterval, pacer: HTTPTransferPacer = .shared) {
+    init(
+        _ connection: NWConnection,
+        queue: DispatchQueue,
+        timeout: TimeInterval,
+        headerTimeout: TimeInterval = 15,
+        pacer: HTTPTransferPacer = .shared
+    ) {
         self.connection = connection
         self.timeout = timeout
+        self.headerTimeout = headerTimeout
         self.pacer = pacer
         timer = DispatchSource.makeTimerSource(queue: queue)
         timer.setEventHandler { connection.cancel() }
         timer.activate()
     }
-    private func receive() async throws {
+
+    fileprivate func cachedTrustedTailscaleProxy() -> Bool? {
+        trustedProxyCache.withLock { $0 }
+    }
+
+    fileprivate func cacheTrustedTailscaleProxy(_ value: Bool) {
+        trustedProxyCache.withLock { $0 = value }
+    }
+
+    private func receive(waitTimeout: TimeInterval? = nil) async throws {
         guard !eof else { throw FramingError(status: 400) }
-        if timeout > 0 { timer.schedule(deadline: .now() + timeout) }
+        let effectiveTimeout = waitTimeout ?? timeout
+        if effectiveTimeout > 0 { timer.schedule(deadline: .now() + effectiveTimeout) }
         let (data, complete): (Data?, Bool) = try await withCheckedThrowingContinuation { continuation in
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, complete, error in
                 self.timer.schedule(deadline: .distantFuture)
@@ -318,7 +361,16 @@ final class TailHTTPConnection: @unchecked Sendable {
             buffer = Data(buffer)
         }
     }
-    private func block(until delimiter: Data, limit: Int, status: Int = 400) async throws -> Data {
+    private func block(
+        until delimiter: Data,
+        limit: Int,
+        status: Int = 400,
+        headerDeadlineActive: Bool = false
+    ) async throws -> Data {
+        var deadlineNs: UInt64?
+        if headerDeadlineActive && headerTimeout > 0 && !buffer.isEmpty {
+            deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(headerTimeout * 1_000_000_000)
+        }
         while true {
             if let range = buffer.range(of: delimiter) {
                 guard buffer.distance(from: buffer.startIndex, to: range.upperBound) <= limit else { throw FramingError(status: status) }
@@ -327,7 +379,19 @@ final class TailHTTPConnection: @unchecked Sendable {
                 return result
             }
             guard buffer.count < limit else { throw FramingError(status: status) }
-            try await receive()
+            let waitTimeout: TimeInterval?
+            if let deadlineNs {
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                guard deadlineNs > nowNs else { throw FramingError(status: 408) }
+                let remainingSec = Double(deadlineNs - nowNs) / 1_000_000_000.0
+                waitTimeout = timeout > 0 ? min(remainingSec, timeout) : remainingSec
+            } else {
+                waitTimeout = nil
+            }
+            try await receive(waitTimeout: waitTimeout)
+            if headerDeadlineActive && headerTimeout > 0 && deadlineNs == nil && !buffer.isEmpty {
+                deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(headerTimeout * 1_000_000_000)
+            }
         }
     }
     private static func trimOWS(_ bytes: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int) -> (Int, Int) {
@@ -569,7 +633,7 @@ final class TailHTTPConnection: @unchecked Sendable {
         if let file = response.file {
             var remaining = file.count
             while remaining > 0 {
-                let count = min(65536, remaining)
+                let count = min(262144, remaining)
                 let chunk = try await HTTPFileIO.run { try file.handle.read(upToCount: count) }
                 guard let data = chunk, !data.isEmpty else { throw FramingError(status: 500) }
                 try await pacer.pace(bytes: data.count)
@@ -582,7 +646,7 @@ final class TailHTTPConnection: @unchecked Sendable {
         while true {
             let request: HTTPRequest
             do {
-                let rawHeader = try await block(until: Self.headerEnd, limit: 32768, status: 431)
+                let rawHeader = try await block(until: Self.headerEnd, limit: 32768, status: 431, headerDeadlineActive: true)
                 request = try parseRequest(rawHeader)
             } catch {
                 if !buffer.isEmpty || !eof {

@@ -390,6 +390,15 @@ final class MediaEngine {
             onAllSessionsClosed?()
         }
     }
+
+    func closeAll() {
+        let active = Array(sessions.values)
+        sessions.removeAll()
+        for session in active {
+            session.shutdown()
+        }
+        updateActivity()
+    }
 }
 
 @MainActor
@@ -418,6 +427,7 @@ private final class ActiveSession {
     private var lastSwitchTask: Task<Void, Never>?
     private var cursorTask: Task<Void, Never>?
     private var lastCursorShape: String = "default"
+    private var lastInputUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
 
     init(transport: TailRTCSession, capture: MediaCapture, displayID: CGDirectDisplayID, viewer: TSAccess.Node?, direct: Bool, ownerClientIP: String? = nil, clientID: String? = nil) {
         self.transport = transport
@@ -589,6 +599,7 @@ private final class ActiveSession {
         }
         transport.onDataChannelMessage = { [weak self] data in
             guard let self, !self.closed else { return }
+            self.lastInputUptimeNs = DispatchTime.now().uptimeNanoseconds
             if let first = data.first, first >= 0x01 && first <= 0x06 {
                 self.controls.handle(data)
             } else if data == Self.pictureReady {
@@ -643,7 +654,17 @@ private final class ActiveSession {
                     self.lastCursorShape = shape
                     self.sendMessage("{\"type\":\"cursor-shape\",\"cursor\":\"\(shape)\"}")
                 }
-                try? await Task.sleep(for: .milliseconds(75))
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let idleNs = nowNs >= self.lastInputUptimeNs ? (nowNs - self.lastInputUptimeNs) : 0
+                let delayMs: Int
+                if idleNs < 1_000_000_000 {
+                    delayMs = 75
+                } else if idleNs < 5_000_000_000 {
+                    delayMs = 250
+                } else {
+                    delayMs = 500
+                }
+                try? await Task.sleep(for: .milliseconds(delayMs))
             }
         }
     }

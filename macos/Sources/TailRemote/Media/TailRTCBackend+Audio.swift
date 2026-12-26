@@ -1,3 +1,4 @@
+import AppKit
 import AudioToolbox
 import CoreMedia
 import CTailRTC
@@ -172,13 +173,22 @@ final class AudioToolboxOpusEncoder {
     }
 }
 
-final class TailRTCSystemAudioOutput: NSObject, SCStreamOutput {
+final class TailRTCSystemAudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     let queue = DispatchQueue(label: "tailremote.tailrtc-system-audio", qos: .userInitiated)
     private let onPCM: (UnsafeBufferPointer<Int16>) -> Void
+    private let onStopped: @Sendable (Error) -> Void
     private var scratch: [Int16] = [Int16](repeating: 0, count: 2048)
 
-    init(onPCM: @escaping (UnsafeBufferPointer<Int16>) -> Void) {
+    init(
+        onPCM: @escaping (UnsafeBufferPointer<Int16>) -> Void,
+        onStopped: @escaping @Sendable (Error) -> Void = { _ in }
+    ) {
         self.onPCM = onPCM
+        self.onStopped = onStopped
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        onStopped(error)
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -246,12 +256,42 @@ extension TailRTCSession {
             }
         }
         hasAudio = true
-        guard useSystemAudioCapture, systemAudioCaptureTask == nil else { return }
-        let output = TailRTCSystemAudioOutput { [weak self] pcm in
-            self?.pushAudioPCM(pcm, hostTime: 0)
+        guard useSystemAudioCapture else { return }
+        if systemAudioWakeObserver == nil {
+            let box = TailRTCCallbackBox(session: self)
+            systemAudioWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.screensDidWakeNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    guard let session = box.session, session.hasAudio else { return }
+                    session.systemAudioRestartAttempt = 0
+                    session.scheduleSystemAudioRestart(immediate: true)
+                }
+            }
         }
+        if systemAudioCaptureTask == nil {
+            startSystemAudioCapture()
+        }
+    }
+
+    @MainActor
+    private func startSystemAudioCapture() {
+        guard useSystemAudioCapture, hasAudio, systemAudioCaptureTask == nil else { return }
+        let output = TailRTCSystemAudioOutput(
+            onPCM: { [weak self] pcm in
+                self?.pushAudioPCM(pcm, hostTime: 0)
+            },
+            onStopped: { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.hasAudio else { return }
+                    self.scheduleSystemAudioRestart(immediate: false)
+                }
+            }
+        )
         systemAudioOutput = output
-        systemAudioCaptureTask = Task {
+        let task = Task { [weak self] () async throws -> SCStream in
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
             try Task.checkCancellation()
             guard let display = content.displays.first else {
@@ -267,24 +307,64 @@ extension TailRTCSession {
             config.sampleRate = 48_000
             config.channelCount = 2
 
-            let stream = SCStream(filter: filter, configuration: config, delegate: nil)
+            let stream = SCStream(filter: filter, configuration: config, delegate: output)
             try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: output.queue)
             if Task.isCancelled {
                 try? stream.removeStreamOutput(output, type: .audio)
                 throw CancellationError()
             }
-            try await stream.startCapture()
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                stream.startCapture { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
+                }
+            }
             if Task.isCancelled {
-                try? await stream.stopCapture()
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    stream.stopCapture { _ in continuation.resume() }
+                }
                 try? stream.removeStreamOutput(output, type: .audio)
                 throw CancellationError()
             }
+            await MainActor.run {
+                self?.systemAudioRestartAttempt = 0
+            }
             return stream
+        }
+        systemAudioCaptureTask = task
+        Task { @MainActor [weak self] in
+            do {
+                _ = try await task.value
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, self.hasAudio, self.systemAudioOutput === output else { return }
+                self.scheduleSystemAudioRestart(immediate: false)
+            }
         }
     }
 
     @MainActor
-    private func stopSystemAudioCapture() {
+    private func scheduleSystemAudioRestart(immediate: Bool) {
+        let backoffs: [Double] = [0.5, 1.5, 3.0, 5.0]
+        guard hasAudio, systemAudioRestartAttempt < backoffs.count else { return }
+        systemAudioRestartTask?.cancel()
+        teardownSystemAudioStream()
+        let delay = immediate ? 0.25 : backoffs[systemAudioRestartAttempt]
+        systemAudioRestartAttempt += 1
+        systemAudioRestartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+            guard let self, !Task.isCancelled, self.hasAudio else { return }
+            self.systemAudioRestartTask = nil
+            self.startSystemAudioCapture()
+        }
+    }
+
+    @MainActor
+    private func teardownSystemAudioStream() {
         let output = systemAudioOutput
         if let task = systemAudioCaptureTask {
             task.cancel()
@@ -299,6 +379,18 @@ extension TailRTCSession {
         }
         systemAudioCaptureTask = nil
         systemAudioOutput = nil
+    }
+
+    @MainActor
+    private func stopSystemAudioCapture() {
+        systemAudioRestartTask?.cancel()
+        systemAudioRestartTask = nil
+        systemAudioRestartAttempt = 0
+        if let observer = systemAudioWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            systemAudioWakeObserver = nil
+        }
+        teardownSystemAudioStream()
     }
 
     @MainActor

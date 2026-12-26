@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os
 import XCTest
 @testable import TailRemote
 
@@ -580,6 +581,68 @@ final class HostHTTPServerTests: XCTestCase {
         for path in ["/../Info.plist", "/%2e%2e/Info.plist", "/sub/file.js", "/missing.js"] {
             XCTAssertEqual(try request(path).status, 404, path)
         }
+    }
+
+    func testStaticI18nJSONRouteAndTraversalRejection() throws {
+        let i18nDir = root.appendingPathComponent("Web/i18n")
+        try FileManager.default.createDirectory(at: i18nDir, withIntermediateDirectories: true)
+        let zhPayload = Data("{\"toolbar.display\":\"显示器\"}".utf8)
+        try zhPayload.write(to: i18nDir.appendingPathComponent("zh-Hans.json"))
+
+        let ok = try request("/i18n/zh-Hans.json")
+        XCTAssertEqual(ok.status, 200)
+        XCTAssertEqual(ok.headers["content-type"], "application/json; charset=utf-8")
+        XCTAssertEqual(ok.body, zhPayload)
+
+        for blocked in ["/i18n/../Info.plist", "/i18n/sub/zh-Hans.json", "/i18n/app.js"] {
+            XCTAssertEqual(try request(blocked).status, 404, blocked)
+        }
+    }
+
+    func testTailscaleProxyVerifierCachedPerKeepAliveConnection() async throws {
+        let verifyCalls = OSAllocatedUnfairLock(initialState: 0)
+        let webRoot = root.appendingPathComponent("Web")
+        let directory = uploads!
+        let transfer = await MainActor.run { PlatformTransfer() }
+        let instance = HostHTTPServer(
+            webRoot: webRoot,
+            port: 0,
+            handler: { _ in try .json(["ok": true]) },
+            createUpload: { name, destination, relPath, transferId, isDirectory, destinationPath in
+                try await HTTPFileIO.run {
+                    try transfer.createUploadFileWithLease(
+                        filename: name,
+                        destination: destination,
+                        relativePath: relPath,
+                        transferId: transferId,
+                        isDirectory: isDirectory,
+                        destinationPath: destinationPath,
+                        baseDirectoryOverride: destination == "folder" ? nil : directory
+                    )
+                }
+            },
+            downloadLookup: { _ in nil },
+            tailscaleProxyVerifier: { _, _, _ in
+                verifyCalls.withLock { $0 += 1 }
+                return true
+            }
+        )
+        let serverTask = Task { try await instance.run() }
+        defer {
+            serverTask.cancel()
+        }
+        try await instance.waitUntilListening()
+        let boundPort = try XCTUnwrap(await instance.listeningPort)
+        await instance.setRemoteURL(URL(string: "https://host.example.ts.net:7443")!)
+
+        let client = try TCPClient(port: boundPort)
+        for _ in 0..<2 {
+            try client.write("GET /api/status HTTP/1.1\r\nHost: host.example.ts.net:7443\r\nX-Forwarded-For: 100.64.0.10\r\n\r\n")
+            XCTAssertEqual(try client.response().status, 200)
+        }
+        XCTAssertEqual(verifyCalls.withLock { $0 }, 1)
+        await instance.stop()
+        _ = await serverTask.result
     }
 
     func testDirectHotPortSwapAndOccupiedPortRollback() async throws {

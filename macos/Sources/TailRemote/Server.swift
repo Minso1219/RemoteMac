@@ -319,10 +319,23 @@ actor HostHTTPServer {
             && headers["x-tailremote-local"].map { DirectNetworkConfig.constantTimeEqual($0, localKey) } == true
         let local = host == localAuthority && headers["x-forwarded-for"] == nil && localSecretOk
         let origin = (local ? "http://" : "https://") + host
-        let isVerifiedRemote = !local
-            && origin == remoteOrigin
-            && headers["x-forwarded-for"] != nil
-            && boundPort.map { tailscaleProxyVerifier(request.clientIP, request.clientPort, $0) } == true
+        let isVerifiedRemote: Bool
+        if !local, origin == remoteOrigin, headers["x-forwarded-for"] != nil, let boundPort {
+            if let cached = request.cachedTrustedTailscaleProxy() {
+                isVerifiedRemote = cached
+            } else {
+                let verifier = tailscaleProxyVerifier
+                let clientIP = request.clientIP
+                let clientPort = request.clientPort
+                let verified = await Task.detached(priority: .userInitiated) {
+                    verifier(clientIP, clientPort, boundPort)
+                }.value
+                request.cacheTrustedTailscaleProxy(verified)
+                isVerifiedRemote = verified
+            }
+        } else {
+            isVerifiedRemote = false
+        }
         guard local || isVerifiedRemote else {
             return .error("Unknown host.", status: 403)
         }
@@ -610,7 +623,18 @@ actor HostHTTPServer {
                 ])
             }
             let fileHandle = handle!
-            let writeThreshold = 65536
+            let targetDir = targetURL.deletingLastPathComponent()
+            if let expectedLength = request.contentLength, expectedLength > 0,
+               !PlatformTransfer.hasSufficientFreeSpace(at: targetDir, additionalBytes: Int64(expectedLength)) {
+                try? await HTTPFileIO.run {
+                    try? fileHandle.close()
+                    try FileManager.default.removeItem(at: targetURL)
+                }
+                throw PlatformError("Not enough free disk space on host.", status: 507)
+            }
+            let writeThreshold = 262144
+            let spaceCheckInterval: Int64 = 16 * 1024 * 1024
+            var nextSpaceCheck = spaceCheckInterval
             var pending = Data()
             do {
                 while let chunk = try await request.nextBodyChunk() {
@@ -623,6 +647,12 @@ actor HostHTTPServer {
                         guard pending.count >= writeThreshold else { continue }
                         batch = pending
                         pending = Data()
+                    }
+                    if bytesWritten + Int64(batch.count) >= nextSpaceCheck {
+                        guard PlatformTransfer.hasSufficientFreeSpace(at: targetDir, additionalBytes: Int64(batch.count)) else {
+                            throw PlatformError("Not enough free disk space on host.", status: 507)
+                        }
+                        nextSpaceCheck = bytesWritten + Int64(batch.count) + spaceCheckInterval
                     }
                     try await HTTPFileIO.run { try fileHandle.write(contentsOf: batch) }
                     bytesWritten += Int64(batch.count)
@@ -682,6 +712,13 @@ actor HostHTTPServer {
     private static func staticResource(for path: String) -> (file: String, mime: String)? {
         if path == "/" || path.hasPrefix("/display/") {
             return ("index.html", "text/html; charset=utf-8")
+        }
+        if path.hasPrefix("/i18n/") {
+            let name = String(path.dropFirst("/i18n/".count))
+            guard !name.isEmpty, !name.contains("/"), !name.contains(".."), name.hasSuffix(".json") else {
+                return nil
+            }
+            return ("i18n/\(name)", "application/json; charset=utf-8")
         }
         // The bundle ships flat, read-only web assets.
         let file = String(path.dropFirst())

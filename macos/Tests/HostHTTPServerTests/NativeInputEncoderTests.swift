@@ -46,6 +46,43 @@ final class NativeInputEncoderTests: XCTestCase {
         XCTAssertEqual(Float(bitPattern: dyBits), 12.25)
     }
 
+    func testMagnifyPacketMatchesWireFormat() throws {
+        let encoder = NativeInputEncoder()
+        let phases: [(NativeMagnifyPhase, String, Double)] = [
+            (.begin, "begin", 0),
+            (.change, "change", -0.125),
+            (.end, "end", 0)
+        ]
+        for (phase, wirePhase, expectedAmount) in phases {
+            let data = try XCTUnwrap(encoder.encodeMagnify(phase: phase, x: 0.25, y: 0.75, amount: -0.125))
+            XCTAssertEqual(data.first, 0x7B)
+            let message = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(Set(message.keys), ["type", "phase", "x", "y", "amount"])
+            XCTAssertEqual(message["type"] as? String, "magnify")
+            XCTAssertEqual(message["phase"] as? String, wirePhase)
+            XCTAssertEqual(message["x"] as? Double, 0.25)
+            XCTAssertEqual(message["y"] as? Double, 0.75)
+            XCTAssertEqual(message["amount"] as? Double, expectedAmount)
+        }
+    }
+
+    func testMagnifyPacketClampsCoordinates() throws {
+        let encoder = NativeInputEncoder()
+        let data = try XCTUnwrap(encoder.encodeMagnify(phase: .change, x: -0.25, y: 1.5, amount: 0.125))
+        let message = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(message["x"] as? Double, 0)
+        XCTAssertEqual(message["y"] as? Double, 1)
+    }
+
+    func testMagnifyRejectsNonFiniteInputs() {
+        let encoder = NativeInputEncoder()
+        for value in [Double.nan, .infinity, -.infinity] {
+            XCTAssertNil(encoder.encodeMagnify(phase: .begin, x: 0.5, y: 0.5, amount: value))
+            XCTAssertNil(encoder.encodeMagnify(phase: .change, x: value, y: 0.5, amount: 0.125))
+            XCTAssertNil(encoder.encodeMagnify(phase: .change, x: 0.5, y: value, amount: 0.125))
+        }
+    }
+
     func testKeyPacketEncodesUTF8Code() {
         let encoder = NativeInputEncoder()
         let data = encoder.encodeKey(down: true, code: "KeyV", modifiers: 8, isRepeat: true)

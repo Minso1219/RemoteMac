@@ -169,6 +169,10 @@ final class PlatformInputSession: NSObject {
             forwardedToDaemon = true
             return
         }
+        if forwardedToDaemon {
+            forwardedToDaemon = false
+            PrivilegedInputClient.shared.release(sessionID: sessionID)
+        }
         handleDirect(data)
     }
 
@@ -590,7 +594,7 @@ final class PlatformInputSession: NSObject {
         event.setIntegerValueField(CGEventField(rawValue: 110)!, value: 8)
         event.setIntegerValueField(CGEventField(rawValue: 132)!, value: phase)
         event.setDoubleValueField(CGEventField(rawValue: 113)!, value: amount)
-        event.post(tap: .cghidEventTap)
+        postEvent(event)
     }
 
     private func point(normalizedX x: Double, normalizedY y: Double) -> CGPoint? {

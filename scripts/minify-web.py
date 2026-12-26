@@ -401,10 +401,17 @@ def _check_web_dir(web_dir: str) -> int:
         if rc != 0:
             return rc
         if os.path.isdir(os.path.join(web_dir, "i18n")):
-            assert not os.path.exists(os.path.join(full_dir, "i18n")), (
-                "Staged web bundle must not retain external i18n/ directory"
+            assert os.path.isdir(os.path.join(full_dir, "i18n")), (
+                "Staged web bundle must retain local i18n/ directory for offline use"
             )
             for lang in EXTERNAL_I18N_LOCALES:
+                staged_pack = os.path.join(full_dir, "i18n", f"{lang}.json")
+                assert os.path.isfile(staged_pack), (
+                    f"Missing bundled i18n pack: {lang}.json"
+                )
+                assert isinstance(json.load(open(staged_pack, "r", encoding="utf-8")), dict), (
+                    f"Invalid bundled i18n pack: {lang}.json"
+                )
                 assert os.path.isfile(os.path.join(export_dir, f"{lang}.json")), (
                     f"Missing exported i18n pack: {lang}.json"
                 )
@@ -541,9 +548,9 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
         except (ValueError, json.JSONDecodeError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
+        _export_i18n_packs(packs, i18n_dir)
         if export_i18n_dir:
             _export_i18n_packs(packs, export_i18n_dir)
-        shutil.rmtree(i18n_dir)
 
     bundled_js = False
     removed_js: set[str] = set()

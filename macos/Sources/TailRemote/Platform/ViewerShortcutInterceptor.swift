@@ -7,6 +7,39 @@ enum ViewerShortcutDecision: Equatable {
     case toggleCapture
 }
 
+struct ViewerCaptureState: Equatable {
+    var windowedCaptureEnabled = false
+    var fullscreenCaptureEnabled = true
+    var isFullscreen = false
+
+    var isCaptureDesired: Bool {
+        isFullscreen ? fullscreenCaptureEnabled : windowedCaptureEnabled
+    }
+
+    mutating func setFullscreen(_ fullscreen: Bool) {
+        isFullscreen = fullscreen
+        if fullscreen {
+            fullscreenCaptureEnabled = true
+        }
+    }
+
+    mutating func toggleCapture() {
+        if isFullscreen {
+            fullscreenCaptureEnabled.toggle()
+        } else {
+            windowedCaptureEnabled.toggle()
+        }
+    }
+
+    func shouldRunEventTap(viewerHasFocus: Bool, isAccessibilityTrusted: Bool) -> Bool {
+        viewerHasFocus && isAccessibilityTrusted
+    }
+
+    func shouldInterceptShortcuts(viewerHasFocus: Bool, isAccessibilityTrusted: Bool) -> Bool {
+        viewerHasFocus && isAccessibilityTrusted && isCaptureDesired
+    }
+}
+
 enum ViewerShortcutPolicy {
     static func modifierBits(from flags: CGEventFlags) -> Int {
         (flags.contains(.maskShift) ? 1 : 0) |
@@ -74,7 +107,7 @@ enum ViewerShortcutPolicy {
             intercept = activeInterceptedKeyCodes.contains(keyCode)
         } else {
             switch keyCode {
-            case 0x30, 0x0C, 0x0D, 0x04, 0x2E, 0x2D, 0x11, 0x2B, 0x32:
+            case 0x30, 0x0C, 0x0D, 0x04, 0x2E, 0x2D, 0x11, 0x2B, 0x2F, 0x32:
                 intercept = command
             case 0x31:
                 intercept = command || control || option
@@ -95,7 +128,6 @@ final class ViewerShortcutInterceptor {
     var isCaptureActive = false
     var shouldIntercept: () -> Bool = { false }
     var onKey: ((Bool, String, Int, Bool) -> Void)?
-    var onModifiersChanged: ((Int) -> Void)?
     var onToggleCapture: (() -> Void)?
     var onTapDisabled: (() -> Void)?
 
@@ -106,7 +138,7 @@ final class ViewerShortcutInterceptor {
 
     func start() -> Bool {
         guard tap == nil else { return true }
-        let mask = [CGEventType.keyDown, .keyUp, .flagsChanged].reduce(CGEventMask(0)) {
+        let mask = [CGEventType.keyDown, .keyUp].reduce(CGEventMask(0)) {
             $0 | (1 << $1.rawValue)
         }
         guard let newTap = CGEvent.tapCreate(
@@ -154,10 +186,6 @@ final class ViewerShortcutInterceptor {
             return Unmanaged.passUnretained(event)
         }
         guard shouldIntercept() else { return Unmanaged.passUnretained(event) }
-        if type == .flagsChanged {
-            if isCaptureActive { onModifiersChanged?(ViewerShortcutPolicy.modifierBits(from: event.flags)) }
-            return Unmanaged.passUnretained(event)
-        }
 
         let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
         let isKeyDown = type == .keyDown
@@ -190,7 +218,9 @@ final class ViewerShortcutInterceptor {
             } else {
                 activeInterceptedKeyCodes.remove(keyCode)
             }
-            if isCaptureActive { onKey?(isKeyDown, code, modifiers, isRepeat) }
+            if isCaptureActive || (!isKeyDown && alreadyIntercepted) {
+                onKey?(isKeyDown, code, modifiers, isRepeat)
+            }
             return nil
         case .passThrough:
             return Unmanaged.passUnretained(event)

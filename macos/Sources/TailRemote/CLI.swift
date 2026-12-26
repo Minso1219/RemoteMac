@@ -676,11 +676,16 @@ enum TailRemoteCLI {
         if bundleURL.pathExtension == "app" {
             return bundleURL
         }
-        let systemApp = URL(fileURLWithPath: "/Applications/TailRemote.app")
-        if FileManager.default.fileExists(atPath: systemApp.path) {
-            return systemApp
+        let candidates = [
+            URL(fileURLWithPath: "/Applications/RemoteMac.app"),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/RemoteMac.app"),
+            URL(fileURLWithPath: "/Applications/TailRemote.app"),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/TailRemote.app")
+        ]
+        for candidate in candidates where FileManager.default.fileExists(atPath: candidate.path) {
+            return candidate
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/TailRemote.app")
+        return candidates[0]
     }
 
     @inline(never)
