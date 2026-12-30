@@ -1,10 +1,21 @@
 import AppKit
+import Darwin
 import Foundation
 
 struct RemoteClipboardFile: Equatable, Sendable {
     let token: String
     let name: String
     let size: Int64
+    let isDirectory: Bool
+    let sizeKnown: Bool
+
+    init(token: String, name: String, size: Int64, isDirectory: Bool = false, sizeKnown: Bool = true) {
+        self.token = token
+        self.name = name
+        self.size = size
+        self.isDirectory = isDirectory
+        self.sizeKnown = sizeKnown
+    }
 }
 
 @MainActor
@@ -74,10 +85,10 @@ final class NativeClipboardBridge {
         _ files: [RemoteClipboardFile],
         maxTotalBytes: Int64 = maxAutoSyncTotalBytes
     ) -> Bool {
-        guard !files.isEmpty, maxTotalBytes > 0 else { return false }
+        guard !files.isEmpty, maxTotalBytes >= 0 else { return false }
         var remaining = maxTotalBytes
         for file in files {
-            guard file.size > 0, file.size <= remaining else { return false }
+            guard file.sizeKnown, file.size >= 0, file.size <= remaining else { return false }
             remaining -= file.size
         }
         return true
@@ -102,8 +113,11 @@ final class NativeClipboardBridge {
                   let name = dict["name"] as? String, !name.isEmpty else {
                 return nil
             }
-            let size = (dict["size"] as? NSNumber)?.int64Value ?? 0
-            return RemoteClipboardFile(token: token, name: name, size: size)
+            let isDirectory = (dict["isDirectory"] as? Bool) ?? false
+            let rawSize = (dict["size"] as? NSNumber)?.int64Value
+            return RemoteClipboardFile(
+                token: token, name: name, size: rawSize ?? -1, isDirectory: isDirectory, sizeKnown: rawSize != nil
+            )
         }
     }
 
@@ -171,7 +185,7 @@ final class NativeClipboardBridge {
         let item = NSPasteboardItem()
         item.setString(text, forType: .string)
         item.setData(Data(), forType: Self.syncedMarkerPasteboardType)
-        pasteboard.clearContents()
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
         if pasteboard.writeObjects([item]) {
             recordRemoteClipboard(text: text)
         }
@@ -204,12 +218,13 @@ final class NativeClipboardBridge {
                     item.setData(Data(), forType: Self.syncedMarkerPasteboardType)
                     return item
                 }
-                self.pasteboard.clearContents()
+                self.pasteboard.prepareForNewContents(with: .currentHostOnly)
                 guard self.pasteboard.writeObjects(items) else { return }
                 keepBatch = true
                 self.recordRemoteClipboard()
                 if let file = files.first, files.count == 1 {
-                    self.onToast("已同步远端文件「\(file.name)」，可在 Finder 中直接 ⌘+V 粘贴")
+                    let kind = file.isDirectory ? "文件夹" : "文件"
+                    self.onToast("已同步远端\(kind)「\(file.name)」，可在 Finder 中直接 ⌘+V 粘贴")
                 } else {
                     self.onToast("已同步 \(files.count) 个远端文件，可在 Finder 中直接 ⌘+V 粘贴")
                 }
@@ -235,16 +250,25 @@ final class NativeClipboardBridge {
 
     private func offerManualDownload(_ files: [RemoteClipboardFile]) {
         var total: Int64 = 0
-        var size = "大小未知"
+        var sizeKnown = true
         for file in files {
             let (sum, overflow) = total.addingReportingOverflow(file.size)
-            if file.size <= 0 || overflow {
-                total = 0
+            guard file.sizeKnown, file.size >= 0, !overflow else {
+                sizeKnown = false
                 break
             }
             total = sum
         }
-        if total > 0 {
+        let size: String
+        if !sizeKnown {
+            size = "大小未知"
+        } else if total == 0 {
+            let formatter = ByteCountFormatter()
+            formatter.allowedUnits = .useBytes
+            formatter.allowsNonnumericFormatting = false
+            formatter.includesUnit = false
+            size = "\(formatter.string(fromByteCount: total)) B"
+        } else {
             size = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
         }
 
@@ -281,20 +305,50 @@ final class NativeClipboardBridge {
     private func downloadFiles(_ files: [RemoteClipboardFile], into directory: URL) async throws -> [URL] {
         let fm = FileManager.default
         let staging = directory.appendingPathComponent(".RemoteMac-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: staging) }
 
         var urls: [URL] = []
         let stagedFile = staging.appendingPathComponent("download")
         for file in files {
             try Task.checkCancellation()
+            defer { try? fm.removeItem(at: stagedFile) }
             try await downloadHandler(file, stagedFile)
             try Task.checkCancellation()
             let name = PlatformTransfer.sanitizeFilename(file.name)
                 .replacingOccurrences(of: "\0", with: "_")
-            urls.append(try Self.moveDownload(stagedFile, into: directory, named: name))
+            if file.isDirectory {
+                let extractDir = staging.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                defer { try? fm.removeItem(at: extractDir) }
+                let restoredFolder = try await Task.detached(priority: .utility) {
+                    try Self.extractDownloadedFolder(stagedFile, into: extractDir)
+                }.value
+                try Task.checkCancellation()
+                urls.append(try Self.moveDownload(restoredFolder, into: directory, named: name))
+            } else {
+                urls.append(try Self.moveDownload(stagedFile, into: directory, named: name))
+            }
         }
         return urls
+    }
+
+    private nonisolated static func extractDownloadedFolder(_ archive: URL, into directory: URL) throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-x", "-k", archive.path, directory.path]
+        try ditto.run()
+        ditto.waitUntilExit()
+        guard ditto.terminationReason == .exit, ditto.terminationStatus == 0 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let items = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent != "__MACOSX" }
+        guard items.count == 1, let item = items.first, fileMode(at: item) == S_IFDIR else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return URL(fileURLWithPath: item.path, isDirectory: true)
     }
 
     private static func moveDownload(_ source: URL, into directory: URL, named name: String) throws -> URL {
@@ -306,7 +360,7 @@ final class NativeClipboardBridge {
             if index > 0 {
                 filename = ext.isEmpty ? "\(stem) (\(index))" : "\(stem) (\(index)).\(ext)"
             }
-            let destination = directory.appendingPathComponent(filename)
+            let destination = directory.appendingPathComponent(filename, isDirectory: source.hasDirectoryPath)
             // The exclusive rename closes the race with Finder or another download creating the same name.
             if renameatx_np(AT_FDCWD, source.path, AT_FDCWD, destination.path, UInt32(RENAME_EXCL)) == 0 {
                 return destination
@@ -568,37 +622,49 @@ final class NativeClipboardBridge {
         }
     }
 
-    private struct UploadEntry: Sendable {
+    struct UploadEntry: Sendable {
         let url: URL
         let relativePath: String
         let isDirectory: Bool
         let isRoot: Bool
     }
 
-    private nonisolated static func collectUploadEntries(from urls: [URL]) -> [UploadEntry] {
+    private nonisolated static func fileMode(at url: URL) -> mode_t? {
+        var info = stat()
+        guard Darwin.lstat(url.path, &info) == 0 else { return nil }
+        return info.st_mode & S_IFMT
+    }
+
+    nonisolated static func collectUploadEntries(from urls: [URL]) -> [UploadEntry] {
         let fm = FileManager.default
         var entries: [UploadEntry] = []
-        for url in urls {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
-            if !isDir.boolValue {
+        for input in urls {
+            let fileURL = (input as NSURL).filePathURL ?? input
+            // Check the selected item before resolving symlinks in its parent path.
+            guard fileURL.isFileURL, let inputMode = fileMode(at: fileURL), inputMode != S_IFLNK else { continue }
+            let url = fileURL.resolvingSymlinksInPath().standardizedFileURL
+            guard url.lastPathComponent != ".DS_Store", let mode = fileMode(at: url),
+                  mode == S_IFREG || mode == S_IFDIR else { continue }
+            if mode == S_IFREG {
                 entries.append(UploadEntry(url: url, relativePath: "", isDirectory: false, isRoot: true))
             } else {
                 let rootName = url.lastPathComponent
                 entries.append(UploadEntry(url: url, relativePath: rootName, isDirectory: true, isRoot: true))
-                let basePath = url.standardizedFileURL.path
-                if let enumerator = fm.enumerator(
-                    at: url,
-                    includingPropertiesForKeys: [.isDirectoryKey],
-                    options: [.skipsHiddenFiles]
-                ) {
+                let basePath = url.path + "/"
+                if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: []) {
                     for case let child as URL in enumerator {
+                        guard let childMode = fileMode(at: child), childMode == S_IFREG || childMode == S_IFDIR else {
+                            continue
+                        }
+                        if child.lastPathComponent == ".DS_Store" {
+                            if childMode == S_IFDIR { enumerator.skipDescendants() }
+                            continue
+                        }
                         let childPath = child.standardizedFileURL.path
-                        guard childPath.hasPrefix(basePath + "/") else { continue }
-                        let suffix = String(childPath.dropFirst(basePath.count + 1))
+                        guard childPath.hasPrefix(basePath) else { continue }
+                        let suffix = String(childPath.dropFirst(basePath.count))
                         let rel = "\(rootName)/\(suffix)"
-                        let isChildDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                        entries.append(UploadEntry(url: child, relativePath: rel, isDirectory: isChildDir, isRoot: false))
+                        entries.append(UploadEntry(url: child, relativePath: rel, isDirectory: childMode == S_IFDIR, isRoot: false))
                     }
                 }
             }

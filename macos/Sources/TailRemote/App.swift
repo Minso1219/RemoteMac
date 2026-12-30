@@ -127,10 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             },
             downloadLookup: { [host] token in
-                await MainActor.run {
-                    guard let entry = host.transfer.download(for: token) else { return nil }
-                    return (entry.url, entry.name)
-                }
+                await host.transfer.download(for: token)
             },
             localKeyURL: LocalKeyStore.defaultURL,
             lanAdvertiser: lanAdvertiser

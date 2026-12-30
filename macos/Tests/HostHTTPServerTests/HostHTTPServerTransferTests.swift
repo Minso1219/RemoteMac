@@ -153,7 +153,7 @@ extension HostHTTPServerTests {
         let directory = uploads!
         let downloadURL = root.appendingPathComponent("bench-download.bin")
         try await withServer(
-            downloadLookup: { token in token == "bench" ? (downloadURL, "bench.bin") : nil },
+            downloadLookup: { token in token == "bench" ? .init(url: downloadURL, name: "bench.bin", size: 0) : nil },
             pacer: pacer
         ) { benchServer, benchPort in
             let benchOrigin = "http://127.0.0.1:\(benchPort)"
@@ -260,7 +260,7 @@ extension HostHTTPServerTests {
         let directory = uploads!
         let downloadURL = root.appendingPathComponent("stress-download.bin")
         try await withServer(
-            downloadLookup: { token in token == "stress" ? (downloadURL, "stress.bin") : nil },
+            downloadLookup: { token in token == "stress" ? .init(url: downloadURL, name: "stress.bin", size: 0) : nil },
             pacer: pacer
         ) { stressServer, stressPort in
             let stressOrigin = "http://127.0.0.1:\(stressPort)"
@@ -350,7 +350,7 @@ extension HostHTTPServerTests {
         let downloadURL = root.appendingPathComponent("stop-paced.bin")
         try payload(256 * 1024).write(to: downloadURL)
         try await withServer(
-            downloadLookup: { token in token == "stoptest" ? (downloadURL, "stop-paced.bin") : nil },
+            downloadLookup: { token in token == "stoptest" ? .init(url: downloadURL, name: "stop-paced.bin", size: 0) : nil },
             pacer: pacer
         ) { stopServer, stopPort in
             let client = try TCPClient(port: stopPort)

@@ -349,12 +349,13 @@ final class RemoteVideoCanvasView: NSView {
         cancelActiveMagnify()
         let mods = modifiers(from: event)
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if event.keyCode == 0x09 && flags == .command {
+        let cleanFlags = flags.intersection([.command, .option, .control, .shift])
+        if event.keyCode == 0x09 && cleanFlags == .command {
             onPasteShortcut?()
             return
         }
         guard let code = NativeInputEncoder.domCode(for: CGKeyCode(event.keyCode)) else { return }
-        if flags.contains(.command) {
+        if cleanFlags.contains(.command) {
             recordPendingCommandKey(code)
         }
         onKey?(true, code, mods, event.isARepeat)
@@ -397,38 +398,26 @@ final class RemoteVideoCanvasView: NSView {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder === self else { return super.performKeyEquivalent(with: event) }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags.contains(.command) {
-            if event.keyCode == 0x09 && flags == .command {
-                onPasteShortcut?()
-                return true
-            }
-            if event.keyCode == 0x08 && flags == .command {
-                // Cmd+C should go to the remote host immediately.
-                if let code = NativeInputEncoder.domCode(for: CGKeyCode(event.keyCode)) {
-                    recordPendingCommandKey(code)
-                    onKey?(true, code, modifiers(from: event), event.isARepeat)
-                    return true
-                }
-            }
-            if event.keyCode == 0x00 && flags == .command ||
-               event.keyCode == 0x07 && flags == .command ||
-               event.keyCode == 0x06 && (flags == .command || flags == [.command, .shift]) {
-                if let code = NativeInputEncoder.domCode(for: CGKeyCode(event.keyCode)) {
-                    recordPendingCommandKey(code)
-                    onKey?(true, code, modifiers(from: event), event.isARepeat)
-                    return true
-                }
-            }
-            if event.keyCode == 0x2F {
-                // Cmd+. is mapped by AppKit to cancelOperation (exit fullscreen); forward it to the remote host.
-                if let code = NativeInputEncoder.domCode(for: CGKeyCode(event.keyCode)) {
-                    recordPendingCommandKey(code)
-                    onKey?(true, code, modifiers(from: event), event.isARepeat)
-                    return true
-                }
-            }
+        let cleanFlags = flags.intersection([.command, .option, .control, .shift])
+        switch (event.keyCode, cleanFlags) {
+        case (0x09, .command):
+            onPasteShortcut?()
+            return true
+        case (0x09, [.command, .option]), (0x08, .command), (0x08, [.command, .option]),
+             (0x00, .command), (0x07, .command), (0x06, .command), (0x06, [.command, .shift]):
+            break
+        case (0x2F, _) where cleanFlags.contains(.command):
+            // AppKit maps Cmd+. to cancelOperation, which exits fullscreen.
+            break
+        default:
+            return super.performKeyEquivalent(with: event)
         }
-        return super.performKeyEquivalent(with: event)
+        guard let code = NativeInputEncoder.domCode(for: CGKeyCode(event.keyCode)) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        recordPendingCommandKey(code)
+        onKey?(true, code, modifiers(from: event), event.isARepeat)
+        return true
     }
 
     // MARK: - NSDraggingDestination

@@ -61,7 +61,7 @@ final class HostHTTPServerTests: XCTestCase {
                 )
             }
         }, downloadLookup: { token in
-            token == "known" ? (download, "文件 café.png") : nil
+            token == "known" ? .init(url: download, name: "文件 café.png", size: 0) : nil
         }, tailscaleProxyVerifier: { _, _, _ in true })
         let instance = server!
         task = Task { try await instance.run() }
@@ -127,7 +127,7 @@ final class HostHTTPServerTests: XCTestCase {
     }
 
     func withServer(
-        downloadLookup: @escaping @Sendable (String) -> (URL, String)? = { _ in nil },
+        downloadLookup: @escaping HostHTTPServer.DownloadLookup = { _ in nil },
         appleTouchIconProvider: (@Sendable () -> Data?)? = nil,
         pacer: HTTPTransferPacer = HTTPTransferPacer(),
         body: (HostHTTPServer, UInt16) async throws -> Void

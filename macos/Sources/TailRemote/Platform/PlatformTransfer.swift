@@ -10,6 +10,14 @@ final class PlatformTransfer {
         let url: URL
         let name: String
         let size: Int64
+        let isDirectory: Bool
+
+        init(url: URL, name: String, size: Int64, isDirectory: Bool = false) {
+            self.url = url
+            self.name = name
+            self.size = size
+            self.isDirectory = isDirectory
+        }
     }
 
     nonisolated static let maxClipboardTextBytes = 2 * 1024 * 1024
@@ -96,7 +104,7 @@ final class PlatformTransfer {
             throw PlatformError("Clipboard content exceeds 2 MB limit.", status: 413)
         }
         let pb = pasteboard
-        pb.clearContents()
+        pb.prepareForNewContents(with: .currentHostOnly)
         if let html, !html.isEmpty {
             pb.setString(html, forType: .html)
         }
@@ -147,9 +155,14 @@ final class PlatformTransfer {
     }
 
     private nonisolated static func lstatMode(at path: String) -> mode_t? {
+        guard let info = fileStat(at: path) else { return nil }
+        return info.st_mode & S_IFMT
+    }
+
+    private nonisolated static func fileStat(at path: String) -> stat? {
         var st = stat()
         guard Darwin.lstat(path, &st) == 0 else { return nil }
-        return st.st_mode & S_IFMT
+        return st
     }
 
     private nonisolated static func hasParentTraversalComponent(_ path: String) -> Bool {
@@ -345,7 +358,7 @@ final class PlatformTransfer {
     func writeClipboardFiles(_ items: [ResolvedClipboardFile]) {
         guard !items.isEmpty else { return }
         let pb = pasteboard
-        pb.clearContents()
+        pb.prepareForNewContents(with: .currentHostOnly)
         // For a single PNG/JPEG screenshot, also place image representation so chat/design apps paste inline.
         if items.count == 1, items[0].isRegularFile,
            ["png", "jpg", "jpeg", "webp", "gif"].contains(items[0].url.pathExtension.lowercased()),
@@ -561,18 +574,41 @@ final class PlatformTransfer {
         maxClipboardExportFiles: Int = 16
     ) -> [(token: String, entry: DownloadEntry)] {
         var exported: [(token: String, entry: DownloadEntry)] = []
-        for url in urls.prefix(maxScanUrls) {
+        for pasteboardURL in urls.prefix(maxScanUrls) {
             if exported.count >= maxClipboardExportFiles { break }
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue,
-               let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-               let size = attrs[.size] as? Int64, size > 0 {
-                let token = UUID().uuidString
-                let entry = DownloadEntry(url: url, name: url.lastPathComponent, size: size)
-                exported.append((token: token, entry: entry))
-            }
+            let url = (pasteboardURL as NSURL).filePathURL ?? pasteboardURL
+            guard let info = fileStat(at: url.path) else { continue }
+            let mode = info.st_mode & S_IFMT
+            let isDirectory = mode == S_IFDIR
+            guard isDirectory || (mode == S_IFREG && info.st_size >= 0) else { continue }
+
+            let size = isDirectory ? directoryExportSize(at: url) : info.st_size
+            let entry = DownloadEntry(url: url, name: url.lastPathComponent, size: size, isDirectory: isDirectory)
+            exported.append((token: UUID().uuidString, entry: entry))
         }
         return exported
+    }
+
+    private nonisolated static func directoryExportSize(
+        at url: URL,
+        maxBytes: Int64 = 50 * 1024 * 1024 + 1,
+        maxEntries: Int = 10_000
+    ) -> Int64 {
+        // FileManager's URL enumerator does not descend into symbolic links.
+        guard let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: []) else {
+            return maxBytes
+        }
+        var total: Int64 = 0
+        var count = 0
+        while let child = entries.nextObject() as? URL {
+            count += 1
+            guard count <= maxEntries else { return maxBytes }
+            guard let info = fileStat(at: child.path), (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_size >= 0 else { continue }
+            guard info.st_size <= maxBytes - total else { return maxBytes }
+            total += info.st_size
+        }
+        return total
     }
 
     private func publishExportedFiles(_ exported: [(token: String, entry: DownloadEntry)]) {
@@ -592,9 +628,16 @@ final class PlatformTransfer {
             "size": first.entry.size,
             "token": first.token,
         ]
+        if first.entry.isDirectory {
+            payload["isDirectory"] = true
+        }
         if exported.count > 1 {
             payload["files"] = exported.map { item -> [String: Any] in
-                ["name": item.entry.name, "size": item.entry.size, "token": item.token]
+                var file: [String: Any] = ["name": item.entry.name, "size": item.entry.size, "token": item.token]
+                if item.entry.isDirectory {
+                    file["isDirectory"] = true
+                }
+                return file
             }
         }
         lastPublishedText = nil

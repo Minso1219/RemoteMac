@@ -122,20 +122,30 @@ final class PlatformTransferTests: XCTestCase {
         XCTAssertTrue(events.isEmpty)
     }
 
-    func testPollEmitsMultiFileClipboardBatchAndSkipsDirsAndEmptyFiles() throws {
+    func testPollEmitsClipboardBatchWithFoldersAndEmptyFilesAndSkipsSymlinks() throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("tailremote-multi-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
         let dirURL = tmp.appendingPathComponent("subdir", isDirectory: true)
-        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        let nestedURL = dirURL.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedURL, withIntermediateDirectories: true)
+        try Data("nested".utf8).write(to: nestedURL.appendingPathComponent("item.txt"))
+        let emptyDirURL = tmp.appendingPathComponent("empty-folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyDirURL, withIntermediateDirectories: false)
         let emptyURL = tmp.appendingPathComponent("empty.txt")
         try Data().write(to: emptyURL)
         let file1 = tmp.appendingPathComponent("one.txt")
         try Data("alpha".utf8).write(to: file1)
         let file2 = tmp.appendingPathComponent("two.bin")
         try Data("beta123".utf8).write(to: file2)
+        try FileManager.default.createSymbolicLink(at: dirURL.appendingPathComponent("nested-link"),
+                                                   withDestinationURL: nestedURL)
+        try FileManager.default.createSymbolicLink(at: dirURL.appendingPathComponent("file-link"),
+                                                   withDestinationURL: file2)
+        let linkURL = tmp.appendingPathComponent("folder-link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: dirURL)
 
         let transfer = PlatformTransfer()
         var events: [String] = []
@@ -143,23 +153,59 @@ final class PlatformTransferTests: XCTestCase {
 
         let pb = NSPasteboard.general
         pb.clearContents()
-        XCTAssertTrue(pb.writeObjects([dirURL as NSURL, emptyURL as NSURL, file1 as NSURL, file2 as NSURL]))
+        let urls = [linkURL, dirURL, emptyDirURL, emptyURL, file1, file2]
+        XCTAssertTrue(pb.writeObjects(urls.map { $0 as NSURL }))
 
         transfer.pollPasteboard()
         XCTAssertEqual(events.count, 1)
-        let payload = try decodeEvent(events[0])
+        let payload = try decodeEvent(XCTUnwrap(events.first))
         XCTAssertEqual(payload["type"] as? String, "clipboard-file")
-        XCTAssertEqual(payload["name"] as? String, "one.txt")
+        XCTAssertEqual(payload["name"] as? String, "subdir")
+        XCTAssertEqual(payload["size"] as? Int64, 6)
+        XCTAssertEqual(payload["isDirectory"] as? Bool, true)
         let files = try XCTUnwrap(payload["files"] as? [[String: Any]])
-        XCTAssertEqual(files.count, 2)
-        XCTAssertEqual(files[0]["name"] as? String, "one.txt")
-        XCTAssertEqual(files[1]["name"] as? String, "two.bin")
+        XCTAssertEqual(files.map { $0["name"] as? String }, ["subdir", "empty-folder", "empty.txt", "one.txt", "two.bin"])
+        XCTAssertEqual(files.map { $0["size"] as? Int64 }, [6, 0, 0, 5, 7])
+        XCTAssertEqual(files.map { $0["isDirectory"] as? Bool }, [true, true, nil, nil, nil])
+        let first = try XCTUnwrap(files.first)
+        XCTAssertEqual(payload["token"] as? String, first["token"] as? String)
 
         for item in files {
             let token = try XCTUnwrap(item["token"] as? String)
             let entry = try XCTUnwrap(transfer.download(for: token))
             XCTAssertEqual(entry.name, item["name"] as? String)
+            XCTAssertEqual(entry.size, item["size"] as? Int64)
+            XCTAssertEqual(entry.isDirectory, item["isDirectory"] as? Bool ?? false)
         }
+    }
+
+    func testPollCapsLargeFolderSize() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tailremote-large-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("large.bin")
+        try Data().write(to: file)
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: 60 * 1024 * 1024)
+
+        let transfer = PlatformTransfer()
+        var events: [String] = []
+        transfer.onClipboardEvent = { events.append($0) }
+
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        XCTAssertTrue(pb.writeObjects([folder as NSURL]))
+        transfer.pollPasteboard()
+
+        XCTAssertEqual(events.count, 1)
+        let payload = try decodeEvent(XCTUnwrap(events.first))
+        XCTAssertEqual(payload["type"] as? String, "clipboard-file")
+        XCTAssertEqual(payload["name"] as? String, folder.lastPathComponent)
+        XCTAssertEqual(payload["size"] as? Int64, 50 * 1024 * 1024 + 1)
+        XCTAssertEqual(payload["isDirectory"] as? Bool, true)
+        XCTAssertNil(payload["files"])
     }
 
     func testPollAndClipboardTextSkipConcealedTransientAndAutoGeneratedPasteboard() throws {

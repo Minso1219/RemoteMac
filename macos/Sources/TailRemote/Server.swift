@@ -83,7 +83,7 @@ struct HostResponse: Sendable {
 actor HostHTTPServer {
     typealias Handler = @Sendable (HostRequest) async throws -> HostResponse
     typealias UploadCreator = @Sendable (String, String, String?, String?, Bool, String?) async throws -> (url: URL, handle: FileHandle?, relativePath: String, releaseLease: (@Sendable () -> Void)?)
-    typealias DownloadLookup = @Sendable (String) async -> (url: URL, name: String)?
+    typealias DownloadLookup = @Sendable (String) async -> PlatformTransfer.DownloadEntry?
     typealias TailscaleProxyVerifier = @Sendable (_ clientIP: String, _ clientPort: UInt16, _ serverPort: UInt16) -> Bool
 
     private static let directCookieName = "tr_direct"
@@ -687,20 +687,51 @@ actor HostHTTPServer {
 
     private nonisolated func handleFileDownload(_ request: HTTPRequest) async -> HostResponse {
         guard let token = request.query["token"], !token.isEmpty,
-              let entry = await downloadLookup(token),
-              let body = try? await HTTPFileIO.run({ try HTTPFileBody(url: entry.url) }) else {
+              let entry = await downloadLookup(token) else {
             return .error("File is no longer available.", status: 404)
         }
-        let encoded = entry.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "download"
+        let body = try? await HTTPFileIO.run {
+            guard entry.isDirectory else { return try HTTPFileBody(url: entry.url) }
+
+            var info = stat()
+            guard Darwin.lstat(entry.url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            let zipURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("TailRemote-\(UUID().uuidString).zip")
+            // HTTPFileBody owns the open descriptor after the archive is unlinked.
+            defer { try? FileManager.default.removeItem(at: zipURL) }
+
+            let ditto = Process()
+            ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            ditto.arguments = ["-c", "-k", "--norsrc", "--keepParent", entry.url.path, zipURL.path]
+            try ditto.run()
+            ditto.waitUntilExit()
+            guard ditto.terminationReason == .exit, ditto.terminationStatus == 0 else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            return try HTTPFileBody(url: zipURL)
+        }
+        guard let body else {
+            return .error("File is no longer available.", status: 404)
+        }
+
+        let name = entry.isDirectory ? "\(entry.name).zip" : entry.name
+        let allowedCharacters = entry.isDirectory
+            ? CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+            : .urlPathAllowed
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: allowedCharacters) ?? "download"
         var asciiFallback = ""
-        asciiFallback.reserveCapacity(entry.name.count)
-        for ch in entry.name {
-            asciiFallback.append(ch.isASCII && ch != "\"" ? ch : "_")
+        asciiFallback.reserveCapacity(name.count)
+        for ch in name {
+            let safeForQuotedName = ch.isASCII && ch != "\""
+                && (!entry.isDirectory || (ch >= " " && ch < "\u{7F}" && ch != "\\"))
+            asciiFallback.append(safeForQuotedName ? ch : "_")
         }
         return HostResponse(
             status: 200,
             headers: [
-                "content-type": "application/octet-stream",
+                "content-type": entry.isDirectory ? "application/zip" : "application/octet-stream",
                 "cache-control": "no-store",
                 "x-frame-options": "DENY",
                 "content-disposition": "attachment; filename=\"\(asciiFallback)\"; filename*=UTF-8''\(encoded)"
